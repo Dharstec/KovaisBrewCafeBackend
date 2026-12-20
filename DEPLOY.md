@@ -26,6 +26,13 @@ On the database server (or anywhere `pg_dump` can reach it):
 pg_dump -Fc -h <host> -U <user> -d <database> -f kovais_before_pos_upgrade.dump
 ```
 
+When PostgreSQL runs on the backend server itself, this is simpler and always
+includes every table:
+
+```sh
+sudo -u postgres pg_dump -Fc kovais_brew_cafe > ~/kovais_before_pos_upgrade.dump
+```
+
 Check the file is not empty. Keep it until the new version has run a few days.
 To restore: `pg_restore -c -h <host> -U <user> -d <database> kovais_before_pos_upgrade.dump`.
 
@@ -40,6 +47,26 @@ npm run migrate -- --to 2026-12-20_01
 ```
 
 The running (old) backend is not affected.
+
+If it stops with `must be owner of table …`, the database user in `.env` can
+read and write the tables but does not own them (the `postgres` admin created
+them), so it cannot change them. Make it the owner once, then run the
+migration again. This changes no data, and the failed migration was rolled back.
+
+```sh
+APP_DB_USER=$(node -p 'require("dotenv").config(); process.env.POSTGRESQL_USER')
+sudo -u postgres psql -d kovais_brew_cafe -v ON_ERROR_STOP=1 -v app="$APP_DB_USER" <<'SQL'
+BEGIN;
+SELECT format('ALTER TABLE public.%I OWNER TO %I', tablename, :'app')
+  FROM pg_tables WHERE schemaname = 'public' AND tableowner <> :'app' \gexec
+SELECT format('GRANT CREATE ON DATABASE %I TO %I', current_database(), :'app') \gexec
+GRANT USAGE, CREATE ON SCHEMA public TO :"app";
+COMMIT;
+SQL
+```
+
+The `GRANT CREATE ON DATABASE` line is for migration 02, which creates the
+`archive` schema.
 
 Admins used to sign in with an e-mail code and may never have had a password.
 Give each one a password now, so they can sign in as soon as the new backend
@@ -56,6 +83,11 @@ when you pass the command on the `ssh` line itself, add `-t`.
 
 ## 3. Deploy the new backend
 
+Only after step 2. On a database without migration 01 the new backend cannot
+sign anyone in: the POS shows "Something went wrong" and the server log has
+`column u.token_version does not exist`. If that happens, take the backup from
+step 1 and run `npm run migrate` on the server straight away. No restart is needed.
+
 Restart it the way you do today (for example `pm2 restart <app>` or your
 service manager). Then check:
 
@@ -71,7 +103,7 @@ Optional settings in `.env` (all have defaults):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `CORS_ORIGINS` | any origin | Comma-separated web origins allowed to call the API, e.g. `https://kovaisbrewcafe.dharstec.com` |
+| `CORS_ORIGINS` | any origin | Comma-separated web origins allowed to call the API: the POS web address, e.g. `https://<POS web address>` (not the API address) |
 | `JWT_EXPIRES_IN` | `365d` | How long a sign-in lasts before signing in again, e.g. `12h`. A password change signs a user out everywhere at once, whatever this is. |
 | `LOGIN_RATE_LIMIT` | `10` | Failed sign-ins allowed per address in 15 minutes |
 | `RESET_LINK_MINUTES` | `30` | How long an e-mailed reset link works |
@@ -83,7 +115,7 @@ says to ask an admin, and admins can still make links in Users & Roles):
 
 | Variable | Example | Meaning |
 |---|---|---|
-| `APP_URL` | `https://kovaisbrewcafe.dharstec.com` | The address the POS is opened at; links in e-mails start with it |
+| `APP_URL` | `https://<POS web address>` | The address staff open the POS at in the browser (the frontend). **Not** the API address `kovaisbrewcafe.dharstec.com`, which only serves the API. Links in e-mails start with it. |
 | `EMAIL_USER` / `EMAIL_PASS` | already set | The Gmail account and app password the old OTP e-mails came from. Keep them: they now send reset links. |
 | `EMAIL_HOST` / `EMAIL_PORT` / `EMAIL_FROM` | Gmail, 465 | Only for another mail server or sender name |
 
