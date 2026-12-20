@@ -1,5 +1,6 @@
 const indexRoute   = require("./routes/index");
 const users        = require("./routes/users");
+const passwordReset = require("./routes/passwordReset");
 const shops        = require("./routes/shops");
 const products     = require("./routes/product");
 const productAddon = require("./routes/productAddon");
@@ -14,6 +15,7 @@ const spend        = require("./routes/spend");
 module.exports = function (app) {
     app.use("/", indexRoute);
     app.use("/api", users);
+    app.use("/api", passwordReset);
     app.use("/api", shops);
     app.use("/api", products);
     app.use("/api", productAddon);

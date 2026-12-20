@@ -291,5 +291,6 @@ const createRole = asyncHandler(async (req, res) => {
 module.exports = {
   login, changeOwnPassword,
   createUser, getUsers, updateUser, deleteUser,
-  getRoles, createRole
+  getRoles, createRole,
+  checkPasswordStrength
 };

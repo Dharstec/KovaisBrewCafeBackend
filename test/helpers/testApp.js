@@ -16,6 +16,8 @@ require('dotenv').config({ path: path.join(ROOT, '.env') });
 
 const TEST_DB = process.env.TEST_DB_NAME || 'kovais_brew_cafe_test';
 if (!/_test$/.test(TEST_DB)) throw new Error(`Refusing to use "${TEST_DB}": test database names must end in _test`);
+// Set before any API module loads: middleware/db opens its pool on first require.
+process.env.POSTGRESQL_DATABASE = TEST_DB;
 
 process.env.SECRET_CODE = process.env.SECRET_CODE || 'test-only-secret';
 process.env.TABLE_USERS = process.env.TABLE_USERS || 'users';
@@ -127,11 +129,18 @@ async function createTestDatabase() {
 
 /** Fresh database + running API. Call stop() in after(). */
 async function startTestApp() {
+  // The pool connects as soon as middleware/db is required, and the line
+  // below drops that database: API modules belong inside tests and hooks.
+  if (require.cache[require.resolve('../../middleware/db')]) {
+    throw new Error('An API module was loaded before startTestApp(); require it inside a test or hook instead');
+  }
   const applied = await createTestDatabase();
-  process.env.POSTGRESQL_DATABASE = TEST_DB;
 
   const { createApp } = require('../../app');
   const pool = require('../../middleware/db');
+  if (pool.options.database !== TEST_DB) {
+    throw new Error(`The API pool points at "${pool.options.database}", not ${TEST_DB}: load ./helpers/testApp before any API module`);
+  }
   const app = createApp();
   const server = await new Promise(resolve => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));

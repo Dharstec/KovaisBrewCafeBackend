@@ -1,12 +1,12 @@
 # Deploying the POS upgrade (December 2026)
 
 This release removes Stock, Targets, Attendance, Advance, Salary and Employees,
-replaces admin e-mail OTP with username + password for everyone, and adds the
-POS core: one-step checkout, card and split payments, dine-in / takeaway with
+replaces admin e-mail OTP with username + password for everyone, adds password
+reset links (by e-mail, or made by an admin), and adds the POS core: one-step checkout, card and split payments, dine-in / takeaway with
 daily token numbers, voids with reasons, an audit trail, reprints marked
 DUPLICATE, day close (Z report), reports, and receipt details per shop.
 
-Three database migrations go with it. They run in two steps around the
+Four database migrations go with it. They run in two steps around the
 backend deploy, so the shop never runs code that does not match the database.
 
 | Migration | What it does | When |
@@ -14,6 +14,7 @@ backend deploy, so the shop never runs code that does not match the database.
 | `2026-12-20_01_pos_core` | Adds columns and tables only. The old backend keeps working. | **Before** the new backend |
 | `2026-12-20_02_archive_inventory_hr` | Moves the stock / HR tables, with all their rows, into the `archive` schema. Nothing is deleted. | **After** the new backend |
 | `2026-12-20_03_drop_login_otp` | Drops the two unused OTP columns on `users`. | **After** the new backend |
+| `2026-12-20_04_password_resets` | Adds the table for password reset links. Nothing else changes. | With 02 and 03 (any time is safe) |
 
 Pick a quiet time (after closing). The whole thing takes a few minutes.
 
@@ -28,17 +29,30 @@ pg_dump -Fc -h <host> -U <user> -d <database> -f kovais_before_pos_upgrade.dump
 Check the file is not empty. Keep it until the new version has run a few days.
 To restore: `pg_restore -c -h <host> -U <user> -d <database> kovais_before_pos_upgrade.dump`.
 
-## 2. Apply the first migration
+## 2. Apply the first migration and give admins a password
 
 On the backend server, in this folder, with the production `.env` in place:
 
 ```sh
 npm install                          # package-lock.json is not kept in git here
-npm run migrate -- --status          # shows the three as pending
+npm run migrate -- --status          # shows the four as pending
 npm run migrate -- --to 2026-12-20_01
 ```
 
 The running (old) backend is not affected.
+
+Admins used to sign in with an e-mail code and may never have had a password.
+Give each one a password now, so they can sign in as soon as the new backend
+is up:
+
+```sh
+npm run set-password -- <username-or-email>
+```
+
+It first prints the user and database it found, then asks for the password
+twice and shows nothing while you type (Backspace works; Ctrl+C cancels without
+changing anything). It needs a real terminal: a normal ssh login is fine, but
+when you pass the command on the `ssh` line itself, add `-t`.
 
 ## 3. Deploy the new backend
 
@@ -50,7 +64,7 @@ curl https://kovaisbrewcafe.dharstec.com/api/health
 ```
 
 Until step 5 is done it answers `503` with `"status": "schema-outdated"` and the
-two pending migrations. That is expected. If anything else looks wrong, restore
+three pending migrations. That is expected. If anything else looks wrong, restore
 the old backend: step 2 did not break it.
 
 Optional settings in `.env` (all have defaults):
@@ -60,9 +74,18 @@ Optional settings in `.env` (all have defaults):
 | `CORS_ORIGINS` | any origin | Comma-separated web origins allowed to call the API, e.g. `https://kovaisbrewcafe.dharstec.com` |
 | `JWT_EXPIRES_IN` | `365d` | How long a sign-in lasts before signing in again, e.g. `12h`. A password change signs a user out everywhere at once, whatever this is. |
 | `LOGIN_RATE_LIMIT` | `10` | Failed sign-ins allowed per address in 15 minutes |
+| `RESET_LINK_MINUTES` | `30` | How long an e-mailed reset link works |
+| `RESET_LINK_ADMIN_HOURS` | `24` | How long a reset link made by an admin works |
+| `FORGOT_RATE_LIMIT` | `5` | "Forgot password?" requests allowed per address in 15 minutes |
 
-`EMAIL_USER` and `EMAIL_PASS` are no longer used (there is no OTP e-mail) and
-can be removed.
+**Reset links by e-mail** need these in `.env` (without them, "Forgot password?"
+says to ask an admin, and admins can still make links in Users & Roles):
+
+| Variable | Example | Meaning |
+|---|---|---|
+| `APP_URL` | `https://kovaisbrewcafe.dharstec.com` | The address the POS is opened at; links in e-mails start with it |
+| `EMAIL_USER` / `EMAIL_PASS` | already set | The Gmail account and app password the old OTP e-mails came from. Keep them: they now send reset links. |
+| `EMAIL_HOST` / `EMAIL_PORT` / `EMAIL_FROM` | Gmail, 465 | Only for another mail server or sender name |
 
 ## 4. Deploy the new frontend
 
@@ -79,23 +102,26 @@ Ask the tills to reload the page once (Ctrl+Shift+R) so they pick up the new ver
 ## 5. Apply the remaining migrations
 
 ```sh
-npm run migrate                      # applies 02 and 03
+npm run migrate                      # applies 02, 03 and 04
 npm run migrate -- --status          # all applied
 curl https://kovaisbrewcafe.dharstec.com/api/health   # 200, "status": "ok"
 ```
 
-## 6. Give admins a password
+## 6. Check that admins can sign in
 
-Admins used to sign in with an e-mail code and may never have had a password.
-Set one from the server shell (it asks twice and does not echo):
+Sign in with the username or e-mail and the password from step 2. Later, a
+forgotten password is reset in one of these ways:
 
-```sh
-npm run set-password -- <username-or-email>
-```
+* **Forgot password?** on the sign-in page e-mails a link to the account's
+  address (needs `APP_URL` and the e-mail settings above). Try it once with
+  your own account.
+* **Reset link** next to each user in **More → Users & Roles**: an admin copies
+  the link, or shares it on WhatsApp from a phone. Use this for staff without
+  a real e-mail address.
+* `npm run set-password -- <username-or-email>` on the server.
 
-Do this for each admin. Anyone can later change their own password under
-**Settings → Password**; an admin can reset staff passwords under
-**More → Users & Roles**.
+Each link works once and signs the user out on every device. Anyone can change
+their own password under **Settings → Password**.
 
 ## 7. Shop details on receipts
 
