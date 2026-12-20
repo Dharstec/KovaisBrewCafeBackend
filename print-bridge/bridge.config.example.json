@@ -1,0 +1,5 @@
+{
+  "port": 9123,
+  "allowedOrigins": ["https://kovaisbrewcafe.dharstec.com", "http://localhost:4200"],
+  "token": ""
+}

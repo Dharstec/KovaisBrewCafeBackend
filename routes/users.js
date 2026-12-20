@@ -1,10 +1,29 @@
-const express = require('express');
-const router = express.Router();
-const { login, createUser, getShops, getUsers, updateUser, deleteUser, getRoles, createRole } = require('../controllers/users');
+const express   = require('express');
+const rateLimit = require('express-rate-limit');
+const router    = express.Router();
+const {
+  login, changeOwnPassword,
+  createUser, getUsers, updateUser, deleteUser,
+  getRoles, createRole
+} = require('../controllers/users');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
 
+/* Slow down password guessing: 10 failed sign-ins per 15 minutes per
+   address (successful sign-ins are not counted). */
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: parseInt(process.env.LOGIN_RATE_LIMIT, 10) || 10,
+  skipSuccessfulRequests: true,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { success: false, code: 'TOO_MANY_ATTEMPTS', message: 'Too many failed sign-ins. Wait 15 minutes and try again.' }
+});
+
 // Public
-router.post('/login', login);
+router.post('/login', loginLimiter, login);
+
+// Signed-in user
+router.post('/me/password', verifyToken, loginLimiter, changeOwnPassword);
 
 // Admin-only
 router.post('/create',        verifyToken, requireAdmin, createUser);
@@ -13,8 +32,5 @@ router.put('/users/:id',      verifyToken, requireAdmin, updateUser);
 router.delete('/users/:id',   verifyToken, requireAdmin, deleteUser);
 router.get('/roles',          verifyToken, requireAdmin, getRoles);
 router.post('/roles',         verifyToken, requireAdmin, createRole);
-
-// Shop list (any authenticated user)
-router.get('/shops', verifyToken, getShops);
 
 module.exports = router;

@@ -1,782 +1,557 @@
-const DB = require("../middleware/dbFunctions");
+/* ─────────────────────────────────────────────────────────────────────
+   Bills: hold (pending), checkout, edit, cancel, void, reprint, lists.
 
-/* =========================================================
-   HELPER — FIFO deduction from stock_entries (per shop)
-   ========================================================= */
-async function _deductStockItem(client, stockItemId, totalUsed, billId, note, shopId) {
-  await client.query(
-    `UPDATE stock_items SET current_qty = current_qty - $1, updated_at = NOW() WHERE id = $2 AND shop_id = $3`,
-    [totalUsed, stockItemId, shopId]
-  );
+   Status flow
+     PENDING ──checkout──▶ COMPLETED ──void──▶ VOID
+        └──────cancel───▶ CANCELLED
+   Completed bills are never deleted: a mistake is voided with a reason,
+   and every change is written to bill_audit.
+   ───────────────────────────────────────────────────────────────────── */
+const pool = require('../middleware/db');
+const { withTransaction } = require('../helpers/tx');
+const { asyncHandler, badRequest, notFoundError, conflict, forbidden } = require('../helpers/http');
+const { round2, toId, toDate, toText } = require('../helpers/validate');
+const { isManager } = require('../middleware/auth');
+const svc = require('../services/billing');
 
-  const batches = await client.query(
-    `SELECT id, remaining_qty FROM stock_entries
-     WHERE stock_item_id = $1 AND remaining_qty > 0 AND shop_id = $2
-     ORDER BY expiry_date ASC NULLS LAST, purchase_date ASC, created_at ASC`,
-    [stockItemId, shopId]
-  );
+/* Admins may back-date a bill (e.g. entering paper bills from yesterday).
+   A back-dated bill is stamped at midnight of that day, which receipts
+   print as date only. Today, a future date, or no date means "now". */
+function resolveBackdate(req) {
+  if (req.role_type !== 'Admin' || !req.body.bill_date) return null;
+  const d = toDate(String(req.body.bill_date).slice(0, 10));
+  if (!d) throw badRequest('INVALID_DATE', 'Invalid bill date');
+  return d;
+}
+const CREATED_AT_SQL = n =>
+  `CASE WHEN $${n}::date IS NULL OR $${n}::date >= CURRENT_DATE THEN now() ELSE $${n}::date::timestamp END`;
 
-  let remaining = totalUsed;
-  for (const batch of batches.rows) {
-    if (remaining <= 0) break;
-    const deduct = Math.min(remaining, Number(batch.remaining_qty));
-    await client.query(
-      `UPDATE stock_entries SET remaining_qty = remaining_qty - $1 WHERE id = $2`,
-      [deduct, batch.id]
-    );
-    await client.query(
-      `INSERT INTO stock_logs (stock_item_id, stock_entry_id, change_qty, action, reference_id, note, shop_id)
-       VALUES ($1, $2, $3, 'USAGE_RESERVED', $4, $5, $6)`,
-      [stockItemId, batch.id, -deduct, billId, note, shopId]
-    );
-    remaining -= deduct;
+function requireReason(value, what) {
+  const reason = toText(value, 500);
+  if (!reason || reason.length < 3) {
+    throw badRequest('REASON_REQUIRED', `Give a reason to ${what} (at least 3 characters)`);
   }
-
-  if (batches.rows.length === 0) {
-    await client.query(
-      `INSERT INTO stock_logs (stock_item_id, stock_entry_id, change_qty, action, reference_id, note, shop_id)
-       VALUES ($1, NULL, $2, 'USAGE_RESERVED', $3, $4, $5)`,
-      [stockItemId, -totalUsed, billId, note, shopId]
-    );
-  }
+  return reason;
 }
 
-async function _deductStock(client, items, billId, shopId) {
-  for (const i of items) {
-    if (!i.productId) continue; // add-on items have no product — skip stock deduction
-    const productRow = await client.query(
-      `SELECT stock_item_id FROM products WHERE id = $1 AND shop_id = $2`,
-      [i.productId, shopId]
-    );
-    const directItemId = productRow.rows[0]?.stock_item_id;
-
-    if (directItemId) {
-      await _deductStockItem(
-        client, directItemId, Number(i.qty), billId,
-        `Reserved for bill #${billId} — direct stock`, shopId
-      );
-      continue;
-    }
-
-    const recipes = await client.query(
-      `SELECT COALESCE(stock_item_id, raw_product_id) AS stock_item_id, used_qty
-       FROM product_recipes
-       WHERE sale_product_id = $1
-         AND COALESCE(stock_item_id, raw_product_id) IS NOT NULL
-         AND shop_id = $2`,
-      [i.productId, shopId]
-    );
-
-    if (recipes.rows.length > 0) {
-      for (const r of recipes.rows) {
-        const totalUsed = Number(r.used_qty) * Number(i.qty);
-        await _deductStockItem(
-          client, r.stock_item_id, totalUsed, billId,
-          `Reserved for bill #${billId} — ingredient`, shopId
-        );
-      }
-    }
-  }
-}
-
-/* =========================================================
-   HELPER — restore stock on cancel (shop-scoped via bill)
-   ========================================================= */
-async function _restoreStock(client, billId) {
-  const logs = await client.query(
-    `SELECT stock_item_id, stock_entry_id, change_qty FROM stock_logs
-     WHERE reference_id = $1 AND action = 'USAGE_RESERVED'`,
-    [billId]
+async function findByLocalId(db, localId, shopId) {
+  const { rows } = await db.query(
+    `SELECT id, status FROM bills WHERE local_id = $1 AND shop_id = $2`,
+    [localId, shopId]
   );
-
-  if (!logs.rows.length) return;
-
-  const itemMap = {};
-  for (const log of logs.rows) {
-    const k = String(log.stock_item_id);
-    itemMap[k] = (itemMap[k] || 0) + Number(log.change_qty);
-  }
-  for (const [id, changeQty] of Object.entries(itemMap)) {
-    await client.query(
-      `UPDATE stock_items SET current_qty = current_qty - $1, updated_at = NOW() WHERE id = $2`,
-      [changeQty, id]
-    );
-  }
-
-  for (const log of logs.rows) {
-    if (!log.stock_entry_id) continue;
-    await client.query(
-      `UPDATE stock_entries SET remaining_qty = remaining_qty - $1 WHERE id = $2`,
-      [log.change_qty, log.stock_entry_id]
-    );
-  }
-
-  await client.query(
-    `UPDATE stock_logs SET action = 'RETURN', note = CONCAT('Cancelled — ', note)
-     WHERE reference_id = $1 AND action = 'USAGE_RESERVED'`,
-    [billId]
-  );
+  return rows[0] || null;
 }
 
-async function _writeCompletionLogs(client, billId) {
-  await client.query(
-    `UPDATE stock_logs SET action = 'USAGE', note = REPLACE(note, 'Reserved for', 'Used for')
-     WHERE reference_id = $1 AND action = 'USAGE_RESERVED'`,
-    [billId]
-  );
-}
+const isLocalIdClash = err => err && err.code === '23505' && err.constraint === 'bills_local_id_idx';
 
-/* =========================================================
-   HELPER — validate stock for a list of cart/bill items
-   Aggregates qty per product, then collects EVERY shortfall
-   (does not short-circuit) so the UI can show the full picture.
-   Returns { ok, shortfall: [{ product_id, product_name,
-     required, available, unit_label?, type: 'direct'|'recipe',
-     ingredients?: [{ stock_item_id, name, required, available, unit_label }]
-   }] }.
-   ========================================================= */
-async function _validateStockForItems(client, items, shopId) {
-  const aggregated = new Map();
-  for (const it of items || []) {
-    const pid = Number(it.productId);
-    const qty = Number(it.qty);
-    if (!pid || !qty || qty <= 0) continue;
-    const prev = aggregated.get(pid);
-    aggregated.set(pid, {
-      productId: pid,
-      name: it.name || prev?.name || `#${pid}`,
-      qty: (prev?.qty || 0) + qty
-    });
-  }
+/* ── Hold a new bill (PENDING) ─────────────────────────────────────── */
+exports.createBill = asyncHandler(async (req, res) => {
+  const shopId    = req.shop_id;
+  const items     = svc.normalizeItems(req.body.items);
+  const orderType = svc.normalizeOrderType(req.body.order_type);
+  const customer  = toText(req.body.customer_name, 500);
+  const localId   = toText(req.body.local_id, 36);
+  const backdate  = resolveBackdate(req);
 
-  const shortfall = [];
+  const create = () => withTransaction(async client => {
+    if (localId) {
+      const existing = await findByLocalId(client, localId, shopId);
+      if (existing) return { replayedId: existing.id };
+    }
+    await svc.checkProducts(client, shopId, items);
+    const subtotal = svc.subtotalOf(items);
+    const token    = await svc.nextToken(client, shopId, backdate);
 
-  for (const i of aggregated.values()) {
-    const productRow = await client.query(
-      `SELECT stock_item_id FROM products WHERE id = $1 AND shop_id = $2`,
-      [i.productId, shopId]
+    const { rows } = await client.query(
+      `INSERT INTO bills (shop_id, customer_name, status, order_type, token_no, subtotal, grand_total,
+                          local_id, created_at, created_by, created_by_name)
+       VALUES ($1, $2, 'PENDING', $3, $4, $5, $5, $6, ${CREATED_AT_SQL(7)}, $8, $9)
+       RETURNING id`,
+      [shopId, customer, orderType, token, subtotal, localId, backdate, req.user_id ?? null, req.user_name ?? null]
     );
-    const directItemId = productRow.rows[0]?.stock_item_id;
+    const billId = rows[0].id;
+    await svc.replaceItems(client, billId, shopId, items);
+    await svc.audit(client, { shopId, billId, action: 'CREATED', details: { subtotal, lines: items.length }, req });
+    return { billId };
+  });
 
-    if (directItemId) {
-      const stock = await client.query(
-        `SELECT current_qty, name, unit_label, base_unit
-         FROM stock_items WHERE id = $1 AND is_active = true AND shop_id = $2`,
-        [directItemId, shopId]
-      );
-      const available = Number(stock.rows[0]?.current_qty ?? 0);
-      if (!stock.rows.length || available < Number(i.qty)) {
-        shortfall.push({
-          product_id:   i.productId,
-          product_name: i.name,
-          type:         'direct',
-          required:     Number(i.qty),
-          available,
-          unit_label:   stock.rows[0]?.unit_label || stock.rows[0]?.base_unit || ''
-        });
-      }
-      continue;
-    }
-
-    const recipes = await client.query(
-      `SELECT COALESCE(pr.stock_item_id, pr.raw_product_id) AS stock_item_id,
-              pr.used_qty,
-              si.name        AS stock_item_name,
-              si.current_qty AS stock_current_qty,
-              si.is_active   AS stock_is_active,
-              si.unit_label,
-              si.base_unit
-         FROM product_recipes pr
-         LEFT JOIN stock_items si
-                ON si.id = COALESCE(pr.stock_item_id, pr.raw_product_id)
-        WHERE pr.sale_product_id = $1
-          AND COALESCE(pr.stock_item_id, pr.raw_product_id) IS NOT NULL
-          AND pr.shop_id = $2`,
-      [i.productId, shopId]
-    );
-
-    if (!recipes.rows.length) continue;
-
-    const insufficient = [];
-    for (const r of recipes.rows) {
-      const totalUsed = Number(r.used_qty) * Number(i.qty);
-      // Treat missing or deactivated stock items as zero-available so they
-      // surface in the shortfall report (matches the original strict behavior).
-      const inactive  = r.stock_is_active === false || r.stock_is_active === null;
-      const available = inactive ? 0 : Number(r.stock_current_qty ?? 0);
-      if (available < totalUsed) {
-        insufficient.push({
-          stock_item_id: r.stock_item_id,
-          name:          r.stock_item_name || 'Unknown',
-          required:      totalUsed,
-          available,
-          unit_label:    r.unit_label || r.base_unit || ''
-        });
-      }
-    }
-
-    if (insufficient.length) {
-      shortfall.push({
-        product_id:   i.productId,
-        product_name: i.name,
-        type:         'recipe',
-        required:     Number(i.qty),
-        ingredients:  insufficient
-      });
-    }
-  }
-
-  return { ok: shortfall.length === 0, shortfall };
-}
-
-/* =========================================================
-   PRE-FLIGHT STOCK CHECK
-   ========================================================= */
-exports.checkStock = async (req, res) => {
-  const client = await DB.getClient();
-  const shopId = req.shop_id;
+  let out;
   try {
-    const { items } = req.body || {};
-    if (!Array.isArray(items) || !items.length) {
-      return res.json({ ok: true, shortfall: [] });
-    }
-    const result = await _validateStockForItems(client, items, shopId);
-    res.json(result);
+    out = await create();
   } catch (err) {
-    console.error("Check stock error:", err);
-    res.status(500).json({ ok: false, message: err.message || "Stock check failed", shortfall: [] });
-  } finally {
-    client.release();
+    if (!isLocalIdClash(err)) throw err;
+    out = { replayedId: (await findByLocalId(pool, localId, shopId)).id };
   }
-};
 
-/* =========================================================
-   CREATE BILL
-   ========================================================= */
-exports.createBill = async (req, res) => {
-  const client = await DB.getClient();
+  const bill = await svc.loadBill(pool, out.billId || out.replayedId, shopId);
+  res.json({
+    bill_id:     bill.id,
+    token_no:    bill.token_no,
+    grand_total: bill.grand_total,
+    replayed:    !!out.replayedId,
+    bill
+  });
+});
+
+/* ── Update a held bill ────────────────────────────────────────────── */
+exports.updateBill = asyncHandler(async (req, res) => {
   const shopId = req.shop_id;
+  const billId = toId(req.params.id);
+  if (!billId) throw notFoundError('Pending bill not found');
+  const items    = svc.normalizeItems(req.body.items);
+  const customer = toText(req.body.customer_name, 500);
 
-  try {
-    const { items, customer_name, local_id, bill_date } = req.body;
-    const createdAt = (bill_date && req.role_type === 'Admin') ? bill_date : null;
+  const result = await withTransaction(async client => {
+    const bill = await svc.loadBill(client, billId, shopId, { forUpdate: true });
+    if (!bill || bill.status !== 'PENDING') throw notFoundError('Pending bill not found');
 
-    if (!Array.isArray(items) || !items.length) {
-      return res.status(400).json({ code: "INVALID_ITEMS", message: "Items array required" });
-    }
+    const orderType = svc.normalizeOrderType(req.body.order_type, bill.order_type || 'DINE_IN');
+    await svc.checkProducts(client, shopId, items);
+    const subtotal = svc.subtotalOf(items);
 
-    if (local_id) {
-      const existing = await client.query(
-        `SELECT id, grand_total FROM bills WHERE local_id = $1 AND shop_id = $2`,
-        [local_id, shopId]
-      );
-      if (existing.rows.length) {
-        client.release();
-        return res.json({ bill_id: existing.rows[0].id, grand_total: existing.rows[0].grand_total });
-      }
-    }
-
-    await client.query("BEGIN");
-
-    for (const i of items) {
-      const hasProduct = i.productId != null;
-      if ((hasProduct && !i.productId) || !i.name || isNaN(Number(i.price)) || Number(i.price) < 0 || !i.qty) {
-        throw { code: "INVALID_ITEM_DATA", message: "Invalid item data", product: i.name };
-      }
-    }
-
-    const billRes = await client.query(
-      `INSERT INTO bills (customer_name, status, grand_total, local_id, created_at, shop_id)
-       VALUES ($1, 'PENDING', 0, $2, COALESCE($3::timestamptz, NOW()), $4) RETURNING id`,
-      [customer_name, local_id || null, createdAt || null, shopId]
-    );
-    const billId = billRes.rows[0].id;
-    let total = 0;
-
-    for (const i of items) {
-      await client.query(
-        `INSERT INTO bill_items (bill_id, product_id, product_name, price, qty, shop_id)
-         VALUES ($1,$2,$3,$4,$5,$6)`,
-        [billId, i.productId || null, i.name, Number(i.price) || 0, i.qty, shopId]
-      );
-      total += Number(i.price) * Number(i.qty);
-    }
-
-    await client.query(`UPDATE bills SET grand_total = $1 WHERE id = $2`, [total, billId]);
-
-    await client.query("COMMIT");
-    res.json({ bill_id: billId, grand_total: total });
-
-  } catch (err) {
-    await client.query("ROLLBACK");
-    console.error("Create bill error:", err);
-    res.status(400).json({
-      success: false,
-      code:    err.code    || "BILL_FAILED",
-      message: err.message || "Bill creation failed",
-      details: err
-    });
-  } finally {
-    client.release();
-  }
-};
-
-/* =========================================================
-   UPDATE PENDING BILL
-   ========================================================= */
-exports.updateBill = async (req, res) => {
-  const client = await DB.getClient();
-  const shopId = req.shop_id;
-  try {
-    const billId = Number(req.params.id);
-    const { items, customer_name } = req.body;
-
-    if (!Array.isArray(items) || !items.length) {
-      return res.status(400).json({ msg: "Items required" });
-    }
-
-    await client.query("BEGIN");
-
-    const bill = await client.query(
-      `SELECT id, coupon_code FROM bills WHERE id = $1 AND status = 'PENDING' AND shop_id = $2`,
-      [billId, shopId]
-    );
-    if (!bill.rows.length) {
-      await client.query("ROLLBACK");
-      return res.status(404).json({ msg: "Pending bill not found" });
-    }
-
-    await client.query(`DELETE FROM bill_items WHERE bill_id = $1`, [billId]);
-
-    let total = 0;
-    for (const i of items) {
-      const hasProduct = i.productId != null;
-      if ((hasProduct && !i.productId) || !i.name || isNaN(Number(i.price)) || Number(i.price) < 0 || !i.qty) {
-        throw { code: "INVALID_ITEM_DATA", message: "Invalid item data", product: i.name };
-      }
-      await client.query(
-        `INSERT INTO bill_items (bill_id, product_id, product_name, price, qty, shop_id)
-         VALUES ($1,$2,$3,$4,$5,$6)`,
-        [billId, i.productId || null, i.name, Number(i.price) || 0, i.qty, shopId]
-      );
-      total += Number(i.price) * Number(i.qty);
-    }
-
-    /* Re-validate any already-applied coupon against the new total.
-       Without this, editing the cart after applying a coupon left a
-       stale discount attached even if the bill no longer qualifies. */
-    let couponCode     = null;
+    /* A coupon attached earlier must still qualify for the new total;
+       if it no longer does it is quietly removed. */
+    let couponCode = null;
     let couponDiscount = 0;
-    if (bill.rows[0].coupon_code) {
-      const couponRes = await client.query(
-        `SELECT * FROM coupons
-         WHERE code = $1 AND shop_id = $2 AND is_active = true
-           AND (valid_from IS NULL OR valid_from <= CURRENT_DATE)
-           AND (valid_to   IS NULL OR valid_to   >= CURRENT_DATE)`,
-        [bill.rows[0].coupon_code, shopId]
-      );
-      if (couponRes.rows.length && total >= Number(couponRes.rows[0].min_bill_amount || 0)) {
-        const c = couponRes.rows[0];
-        let discount = c.discount_type === 'PERCENT'
-          ? (total * Number(c.discount_value)) / 100
-          : Number(c.discount_value);
-        if (c.max_discount && discount > Number(c.max_discount)) discount = Number(c.max_discount);
-        if (discount > total) discount = total;
-        couponCode     = bill.rows[0].coupon_code;
-        couponDiscount = discount;
+    if (bill.coupon_code) {
+      try {
+        const r = await svc.resolveCoupon(client, shopId, bill.coupon_code, subtotal);
+        couponCode     = r.coupon.code;
+        couponDiscount = r.discount;
+      } catch (err) {
+        if (err.code !== 'INVALID_COUPON') throw err;
       }
-      // else: coupon no longer valid for the new total — leave it cleared
     }
 
+    await svc.replaceItems(client, billId, shopId, items);
     await client.query(
-      `UPDATE bills SET grand_total = $1, customer_name = $2, coupon_code = $3, coupon_discount = $4 WHERE id = $5`,
-      [total, customer_name, couponCode, couponDiscount, billId]
+      `UPDATE bills
+          SET customer_name = $2, order_type = $3, subtotal = $4, grand_total = $4,
+              coupon_code = $5, coupon_discount = $6, updated_at = now()
+        WHERE id = $1`,
+      [billId, customer, orderType, subtotal, couponCode, couponDiscount]
     );
-
-    await client.query("COMMIT");
-    res.json({ message: "Bill updated", bill_id: billId, grand_total: total, coupon_discount: couponDiscount });
-
-  } catch (err) {
-    await client.query("ROLLBACK");
-    console.error("Update bill error:", err);
-    res.status(400).json({
-      success: false,
-      code:    err.code    || "UPDATE_FAILED",
-      message: err.message || "Bill update failed",
-      details: err
+    await svc.audit(client, {
+      shopId, billId, action: 'UPDATED',
+      details: { before: { subtotal: bill.subtotal, lines: bill.items.length }, after: { subtotal, lines: items.length } },
+      req
     });
-  } finally {
-    client.release();
+    return { subtotal, couponDiscount };
+  });
+
+  res.json({
+    message:         'Bill updated',
+    bill_id:         billId,
+    grand_total:     result.subtotal,
+    coupon_discount: result.couponDiscount
+  });
+});
+
+/* ── Shared completion step ────────────────────────────────────────── */
+async function completeInTx(client, req, bill, items, { couponCode, customer, orderType, backdate }) {
+  const shopId   = req.shop_id;
+  const subtotal = svc.subtotalOf(items);
+
+  let discount = 0;
+  let code = null;
+  if (couponCode) {
+    const r = await svc.resolveCoupon(client, shopId, couponCode, subtotal, { forUpdate: true });
+    discount = r.discount;
+    code     = r.coupon.code;
+    await client.query(`UPDATE coupons SET used_count = COALESCE(used_count, 0) + 1 WHERE id = $1`, [r.coupon.id]);
   }
-};
 
-/* =========================================================
-   COMPLETE BILL
-   ========================================================= */
-exports.completeBill = async (req, res) => {
-  const client = await DB.getClient();
-  const shopId = req.shop_id;
+  const total = round2(subtotal - discount);
+  const pay   = svc.resolvePayment(req.body, total);
+
+  await client.query(
+    `UPDATE bills
+        SET status = 'COMPLETED',
+            customer_name = $2, order_type = $3,
+            subtotal = $4, coupon_code = $5, coupon_discount = $6, discount_amount = $6,
+            grand_total = $7,
+            payment_mode = $8, cash_amount = $9, upi_amount = $10, card_amount = $11, cash_tendered = $12,
+            completed_at = now(), completed_by = $13, completed_by_name = $14,
+            created_at = CASE WHEN $15::date IS NULL OR $15::date >= CURRENT_DATE
+                              THEN created_at ELSE $15::date::timestamp END,
+            updated_at = now()
+      WHERE id = $1`,
+    [bill.id, customer, orderType, subtotal, code, discount, total,
+     pay.payment_mode, pay.cash_amount, pay.upi_amount, pay.card_amount, pay.cash_tendered,
+     req.user_id ?? null, req.user_name ?? null, backdate]
+  );
+
+  await svc.audit(client, {
+    shopId, billId: bill.id, action: 'COMPLETED',
+    details: { subtotal, coupon: code, discount, total, payment: pay },
+    req
+  });
+}
+
+/* ── Checkout: create-or-update and complete in ONE transaction ─────
+   Body: { bill_id? | local_id?, items, customer_name, order_type,
+           coupon_code?, payment_mode, cash_amount?, upi_amount?,
+           card_amount?, cash_tendered?, bill_date? (admin) }
+   Safe to retry: the same local_id (or an already completed bill_id)
+   returns the finished bill instead of charging twice.               */
+exports.checkout = asyncHandler(async (req, res) => {
+  const shopId    = req.shop_id;
+  const items     = svc.normalizeItems(req.body.items);
+  const customer  = toText(req.body.customer_name, 500);
+  const localId   = toText(req.body.local_id, 36);
+  const backdate  = resolveBackdate(req);
+  const couponIn  = toText(req.body.coupon_code, 30);
+  let   billId    = req.body.bill_id != null && req.body.bill_id !== '' ? toId(req.body.bill_id) : null;
+  if (req.body.bill_id != null && req.body.bill_id !== '' && !billId) throw notFoundError('Bill not found');
+
+  const run = () => withTransaction(async client => {
+    let bill = null;
+
+    if (!billId && localId) {
+      const existing = await findByLocalId(client, localId, shopId);
+      if (existing) billId = existing.id;
+    }
+
+    if (billId) {
+      bill = await svc.loadBill(client, billId, shopId, { forUpdate: true });
+      if (!bill) throw notFoundError('Bill not found');
+      if (bill.status === 'COMPLETED') return { billId, replayed: true };
+      if (bill.status !== 'PENDING') {
+        throw conflict('BILL_CLOSED', `Bill #${billId} was ${bill.status.toLowerCase()} and cannot be completed`);
+      }
+    }
+
+    const orderType = svc.normalizeOrderType(req.body.order_type, bill?.order_type || 'DINE_IN');
+    await svc.checkProducts(client, shopId, items);
+
+    if (!bill) {
+      const token = await svc.nextToken(client, shopId, backdate);
+      const { rows } = await client.query(
+        `INSERT INTO bills (shop_id, customer_name, status, order_type, token_no, subtotal, grand_total,
+                            local_id, created_at, created_by, created_by_name)
+         VALUES ($1, $2, 'PENDING', $3, $4, 0, 0, $5, ${CREATED_AT_SQL(6)}, $7, $8)
+         RETURNING id`,
+        [shopId, customer, orderType, token, localId, backdate, req.user_id ?? null, req.user_name ?? null]
+      );
+      bill = { id: rows[0].id };
+    } else if (!bill.token_no) {
+      const token = await svc.nextToken(client, shopId, backdate);
+      await client.query(`UPDATE bills SET token_no = $2 WHERE id = $1`, [bill.id, token]);
+    }
+
+    await svc.replaceItems(client, bill.id, shopId, items);
+    await completeInTx(client, req, bill, items, { couponCode: couponIn, customer, orderType, backdate });
+    return { billId: bill.id, replayed: false };
+  });
+
+  let out;
   try {
-    const billId = req.params.id;
-    const { customer_name, payment_mode, bill_date, cash_amount, upi_amount } = req.body;
-    const createdAt = (bill_date && req.role_type === 'Admin') ? bill_date : null;
+    out = await run();
+  } catch (err) {
+    if (!isLocalIdClash(err)) throw err;
+    // Another request with the same local_id won the race; finish via that bill.
+    billId = (await findByLocalId(pool, localId, shopId)).id;
+    out = await run();
+  }
 
-    await client.query("BEGIN");
+  const bill = await svc.loadBill(pool, out.billId, shopId);
+  res.status(out.replayed ? 200 : 201).json({ success: true, replayed: out.replayed, bill });
+});
 
-    const existing = await client.query(
-      `SELECT status, coupon_discount FROM bills WHERE id = $1 AND shop_id = $2`,
-      [billId, shopId]
-    );
-    if (!existing.rows.length) {
-      await client.query("ROLLBACK");
-      return res.status(404).json({ message: "Bill not found" });
+/* ── Complete a held bill (older clients; same rules as checkout) ──── */
+exports.completeBill = asyncHandler(async (req, res) => {
+  const shopId = req.shop_id;
+  const billId = toId(req.params.id);
+  if (!billId) throw notFoundError('Bill not found');
+  const backdate = resolveBackdate(req);
+
+  const result = await withTransaction(async client => {
+    const bill = await svc.loadBill(client, billId, shopId, { forUpdate: true });
+    if (!bill) throw notFoundError('Bill not found');
+    if (bill.status === 'COMPLETED') return { already: true };
+    if (bill.status !== 'PENDING') {
+      throw conflict('BILL_CLOSED', `Bill #${billId} was ${bill.status.toLowerCase()} and cannot be completed`);
     }
-    if (existing.rows[0]?.status === 'COMPLETED') {
-      await client.query("ROLLBACK");
-      return res.json({ message: "Bill already completed" });
-    }
+    const items = svc.normalizeItems(bill.items);
+    const customer = req.body.customer_name !== undefined ? toText(req.body.customer_name, 500) : bill.customer_name;
+    const orderType = svc.normalizeOrderType(req.body.order_type, bill.order_type || 'DINE_IN');
+    await completeInTx(client, req, bill, items, { couponCode: bill.coupon_code, customer, orderType, backdate });
+    return { already: false };
+  });
 
-    /* Load bill items for stock validation + deduction */
-    const billItemsRes = await client.query(
-      `SELECT product_id AS "productId", product_name AS name, price, qty
-       FROM bill_items WHERE bill_id = $1`,
-      [billId]
-    );
-    const items = billItemsRes.rows;
+  const bill = await svc.loadBill(pool, billId, shopId);
+  res.json({ message: result.already ? 'Bill already completed' : 'Bill completed', bill });
+});
 
-    /* Compute the authoritative total server-side from the actual bill
-       items and the bill's own (already-validated) coupon_discount,
-       rather than trusting whatever grand_total/discount_amount the
-       client sends - the client's cart state can be stale. */
-    const subtotal = items.reduce((sum, i) => sum + Number(i.price) * Number(i.qty), 0);
-    let discountAmount = Number(existing.rows[0].coupon_discount) || 0;
-    if (discountAmount > subtotal) discountAmount = subtotal;
-    const grandTotal = subtotal - discountAmount;
+/* ── Cancel a held bill (Admin / Manager, reason recorded) ─────────── */
+exports.cancelBill = asyncHandler(async (req, res) => {
+  if (!isManager(req)) throw forbidden('Only an admin or manager can cancel a held bill');
+  const shopId = req.shop_id;
+  const billId = toId(req.params.id);
+  if (!billId) throw notFoundError('Bill not found');
+  const reason = req.body && req.body.reason !== undefined
+    ? requireReason(req.body.reason, 'cancel this bill')
+    : 'No reason given (older app version)';
 
-    /* Validate stock — collects all shortfalls so the UI can show the full picture */
-    const stockCheck = await _validateStockForItems(client, items, shopId);
-    if (!stockCheck.ok) {
-      throw {
-        code:      "INSUFFICIENT_STOCK",
-        message:   "One or more items are out of stock",
-        shortfall: stockCheck.shortfall
-      };
-    }
-
-    /* Deduct stock now that bill is confirmed complete */
-    await _deductStock(client, items, billId, shopId);
+  await withTransaction(async client => {
+    const bill = await svc.loadBill(client, billId, shopId, { forUpdate: true });
+    if (!bill) throw notFoundError('Bill not found');
+    if (bill.status !== 'PENDING') throw badRequest('NOT_PENDING', 'Only held (pending) bills can be cancelled');
 
     await client.query(
       `UPDATE bills
-       SET customer_name    = $1,
-           payment_mode     = $2,
-           status           = 'COMPLETED',
-           grand_total      = $3,
-           discount_amount  = $4,
-           cash_amount      = $6,
-           upi_amount       = $7,
-           created_at       = COALESCE($8::timestamptz, created_at)
-       WHERE id = $5`,
-      [
-        customer_name, payment_mode,
-        grandTotal, discountAmount,
-        billId,
-        cash_amount != null ? Number(cash_amount) : null,
-        upi_amount  != null ? Number(upi_amount)  : null,
-        createdAt || null
-      ]
+          SET status = 'CANCELLED', cancel_reason = $2, cancelled_at = now(),
+              cancelled_by = $3, cancelled_by_name = $4, updated_at = now()
+        WHERE id = $1`,
+      [billId, reason, req.user_id ?? null, req.user_name ?? null]
     );
-
-    await _writeCompletionLogs(client, billId);
-
-    await client.query("COMMIT");
-    res.json({ message: "Bill completed" });
-
-  } catch (err) {
-    await client.query("ROLLBACK");
-    console.error("Complete bill error:", err);
-    res.status(400).json({ success: false, code: err.code || "COMPLETE_FAILED", message: err.message || "Bill completion failed", details: err });
-  } finally {
-    client.release();
-  }
-};
-
-/* =========================================================
-   CANCEL BILL
-   ========================================================= */
-exports.cancelBill = async (req, res) => {
-  const client = await DB.getClient();
-  const shopId = req.shop_id;
-  try {
-    const billId = req.params.id;
-
-    await client.query("BEGIN");
-
-    const existing = await client.query(
-      `SELECT status FROM bills WHERE id = $1 AND shop_id = $2`,
-      [billId, shopId]
-    );
-    if (!existing.rows.length) {
-      await client.query("ROLLBACK");
-      return res.status(404).json({ message: "Bill not found" });
-    }
-    if (existing.rows[0].status !== 'PENDING') {
-      await client.query("ROLLBACK");
-      return res.status(400).json({ message: "Only PENDING bills can be cancelled" });
-    }
-
-    await client.query(
-      `UPDATE bills SET status = 'CANCELLED' WHERE id = $1`,
-      [billId]
-    );
-
-    await client.query("COMMIT");
-    res.json({ message: "Bill cancelled" });
-
-  } catch (err) {
-    await client.query("ROLLBACK");
-    console.error("Cancel bill error:", err);
-    res.status(500).json({ error: err.message });
-  } finally {
-    client.release();
-  }
-};
-
-/* =========================================================
-   PENDING BILLS
-   ========================================================= */
-exports.pendingBills = async (req, res) => {
-  try {
-    const shopId = req.shop_id;
-    const bills = await DB.PostgresAny(
-      `SELECT * FROM bills WHERE status = 'PENDING' AND shop_id = $1 ORDER BY id DESC`,
-      [shopId]
-    );
-    for (const b of bills) {
-      b.items = await DB.PostgresAny(
-        `SELECT product_id AS "productId", product_name AS name, price, qty
-         FROM bill_items WHERE bill_id = $1`,
-        [b.id]
-      );
-    }
-    res.json(bills);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-};
-
-/* =========================================================
-   COMPLETED BILLS
-   ========================================================= */
-exports.completedBills = async (req, res) => {
-  try {
-    const shopId = req.shop_id;
-    const { start_date, end_date, page = 1, limit = 20 } = req.query;
-
-    const pageNo   = Number(page);
-    const pageSize = Number(limit);
-    const offset   = (pageNo - 1) * pageSize;
-
-    const params = [shopId];
-    let where = `WHERE status = 'COMPLETED' AND shop_id = $1`;
-
-    if (start_date && end_date) {
-      params.push(start_date, end_date);
-      where += ` AND DATE(created_at) BETWEEN $${params.length - 1} AND $${params.length}`;
-    }
-
-    const bills = await DB.PostgresAny(
-      `SELECT * FROM bills ${where}
-       ORDER BY id DESC
-       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
-      [...params, pageSize, offset]
-    );
-
-    for (const b of bills) {
-      b.items = await DB.PostgresAny(
-        `SELECT product_id AS "productId", product_name AS name, price, qty
-         FROM bill_items WHERE bill_id = $1`,
-        [b.id]
-      );
-    }
-
-    const count = await DB.PostgresAny(
-      `SELECT COUNT(*) AS total FROM bills ${where}`,
-      params
-    );
-
-    const summary = await DB.PostgresAny(
-      `SELECT
-         SUM(CASE WHEN payment_mode = 'CASH'  THEN grand_total
-                  WHEN payment_mode = 'SPLIT' THEN COALESCE(cash_amount, 0)
-                  ELSE 0 END) AS cash_total,
-         SUM(CASE WHEN payment_mode = 'UPI'   THEN grand_total
-                  WHEN payment_mode = 'SPLIT' THEN COALESCE(upi_amount, 0)
-                  ELSE 0 END) AS upi_total,
-         SUM(grand_total) AS grand_total
-       FROM bills ${where}`,
-      params
-    );
-
-    res.json({
-      data:       bills,
-      total:      Number(count[0].total),
-      totalPages: Math.ceil(Number(count[0].total) / pageSize),
-      summary:    summary[0]
+    await svc.audit(client, {
+      shopId, billId, action: 'CANCELLED', reason,
+      details: { subtotal: bill.subtotal, items: bill.items }, req
     });
+  });
 
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: err.message });
-  }
-};
+  res.json({ message: 'Bill cancelled', bill_id: billId });
+});
 
-async function _restoreCompletedStock(client, billId) {
-  const logs = await client.query(
-    `SELECT stock_item_id, stock_entry_id, change_qty FROM stock_logs
-     WHERE reference_id = $1 AND action = 'USAGE'`,
-    [billId]
-  );
-  if (!logs.rows.length) return;
-
-  const itemMap = {};
-  for (const log of logs.rows) {
-    const k = String(log.stock_item_id);
-    itemMap[k] = (itemMap[k] || 0) + Number(log.change_qty);
-  }
-  for (const [id, changeQty] of Object.entries(itemMap)) {
-    await client.query(
-      `UPDATE stock_items SET current_qty = current_qty - $1, updated_at = NOW() WHERE id = $2`,
-      [changeQty, id]
-    );
-  }
-
-  for (const log of logs.rows) {
-    if (!log.stock_entry_id) continue;
-    await client.query(
-      `UPDATE stock_entries SET remaining_qty = remaining_qty - $1 WHERE id = $2`,
-      [log.change_qty, log.stock_entry_id]
-    );
-  }
+/* ── Void a completed bill (Admin / Manager, reason recorded) ──────── */
+async function voidInTx(client, req, billId, reason) {
+  const shopId = req.shop_id;
+  const bill = await svc.loadBill(client, billId, shopId, { forUpdate: true });
+  if (!bill) throw notFoundError('Bill not found');
+  if (bill.status === 'VOID') throw conflict('ALREADY_VOID', `Bill #${billId} is already void`);
+  if (bill.status !== 'COMPLETED') throw badRequest('NOT_COMPLETED', 'Only completed bills can be voided');
 
   await client.query(
-    `DELETE FROM stock_logs WHERE reference_id = $1 AND action = 'USAGE'`,
-    [billId]
+    `UPDATE bills
+        SET status = 'VOID', cancel_reason = $2, cancelled_at = now(),
+            cancelled_by = $3, cancelled_by_name = $4, updated_at = now()
+      WHERE id = $1`,
+    [billId, reason, req.user_id ?? null, req.user_name ?? null]
   );
+  if (bill.coupon_code) {
+    await client.query(
+      `UPDATE coupons SET used_count = GREATEST(COALESCE(used_count, 0) - 1, 0)
+        WHERE UPPER(code) = UPPER($1) AND shop_id = $2`,
+      [bill.coupon_code, shopId]
+    );
+  }
+  await svc.audit(client, { shopId, billId, action: 'VOIDED', reason, details: { bill }, req });
 }
 
-/* =========================================================
-   EDIT COMPLETED BILL
-   ========================================================= */
-exports.editCompletedBill = async (req, res) => {
-  if (req.role_type !== 'Admin') {
-    return res.status(403).json({ msg: 'Admin access required' });
-  }
+exports.voidBill = asyncHandler(async (req, res) => {
+  if (!isManager(req)) throw forbidden('Only an admin or manager can void a bill');
+  const billId = toId(req.params.id);
+  if (!billId) throw notFoundError('Bill not found');
+  const reason = requireReason(req.body && req.body.reason, 'void this bill');
 
-  const client = await DB.getClient();
+  await withTransaction(client => voidInTx(client, req, billId, reason));
+  const bill = await svc.loadBill(pool, billId, req.shop_id);
+  res.json({ message: `Bill #${billId} voided`, bill });
+});
+
+/* Older clients called DELETE; completed bills are now voided instead. */
+exports.deleteCompletedBill = asyncHandler(async (req, res) => {
+  if (req.role_type !== 'Admin') throw forbidden('Admin access required');
+  const billId = toId(req.params.id);
+  if (!billId) throw notFoundError('Bill not found');
+  const reason = toText(req.body && req.body.reason, 500) || 'Deleted from the completed bills screen';
+
+  await withTransaction(client => voidInTx(client, req, billId, reason));
+  res.json({ message: `Bill #${billId} voided (kept for audit)`, bill_id: billId });
+});
+
+/* ── Edit a completed bill (Admin) ─────────────────────────────────── */
+exports.editCompletedBill = asyncHandler(async (req, res) => {
+  if (req.role_type !== 'Admin') throw forbidden('Admin access required');
   const shopId = req.shop_id;
-  try {
-    const billId = Number(req.params.id);
-    const { items, customer_name } = req.body;
+  const billId = toId(req.params.id);
+  if (!billId) throw notFoundError('Completed bill not found');
+  const items  = svc.normalizeItems(req.body.items);
+  const reason = toText(req.body.reason, 500);
 
-    if (!Array.isArray(items) || !items.length) {
-      return res.status(400).json({ msg: 'Items required' });
+  await withTransaction(async client => {
+    const before = await svc.loadBill(client, billId, shopId, { forUpdate: true });
+    if (!before || before.status !== 'COMPLETED') throw notFoundError('Completed bill not found');
+
+    // Shop membership is checked; prices are the admin's call here.
+    const ids = [...new Set(items.filter(i => i.productId).map(i => i.productId))];
+    if (ids.length) {
+      const { rows } = await client.query(
+        `SELECT COUNT(*)::int AS n FROM products WHERE id = ANY($1::int[]) AND shop_id = $2`, [ids, shopId]);
+      if (rows[0].n !== ids.length) throw badRequest('UNKNOWN_PRODUCT', "An item is not on this shop's menu");
     }
 
-    await client.query('BEGIN');
+    const subtotal = svc.subtotalOf(items);
+    // The discount originally given is kept, but never more than the new subtotal.
+    const discount = round2(Math.min(Number(before.discount_amount || before.coupon_discount || 0), subtotal));
+    const total    = round2(subtotal - discount);
 
-    const bill = await client.query(
-      `SELECT id FROM bills WHERE id = $1 AND status = 'COMPLETED' AND shop_id = $2`,
-      [billId, shopId]
-    );
-    if (!bill.rows.length) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ msg: 'Completed bill not found' });
+    let payBody;
+    if (req.body.payment_mode) {
+      payBody = req.body;
+    } else if (before.payment_mode && before.payment_mode !== 'SPLIT') {
+      payBody = { payment_mode: before.payment_mode };
+    } else if (Math.abs(total - Number(before.grand_total)) < 0.01) {
+      payBody = { payment_mode: before.payment_mode || 'CASH',
+                  cash_amount: before.cash_amount, upi_amount: before.upi_amount, card_amount: before.card_amount };
+    } else {
+      throw badRequest('PAYMENT_REQUIRED', 'The total changed: enter how the new total was paid');
     }
+    const pay = svc.resolvePayment(payBody, total);
+    const tendered = pay.cash_tendered ?? (before.cash_tendered != null && before.cash_tendered >= pay.cash_amount && pay.cash_amount > 0
+      ? before.cash_tendered : null);
 
-    await _restoreCompletedStock(client, billId);
+    const customer  = req.body.customer_name !== undefined ? toText(req.body.customer_name, 500) : before.customer_name;
+    const orderType = svc.normalizeOrderType(req.body.order_type, before.order_type || 'DINE_IN');
 
-    await client.query(`DELETE FROM bill_items WHERE bill_id = $1`, [billId]);
-
-    let total = 0;
-    for (const i of items) {
-      const hasProduct = i.productId != null;
-      if ((hasProduct && !i.productId) || !i.name || isNaN(Number(i.price)) || Number(i.price) < 0 || !i.qty) {
-        throw { code: 'INVALID_ITEM_DATA', message: `Invalid item: ${i.name}` };
-      }
-      await client.query(
-        `INSERT INTO bill_items (bill_id, product_id, product_name, price, qty, shop_id)
-         VALUES ($1,$2,$3,$4,$5,$6)`,
-        [billId, i.productId || null, i.name, Number(i.price) || 0, i.qty, shopId]
-      );
-      total += Number(i.price) * Number(i.qty);
-    }
-
-    await _deductStock(client, items, billId, shopId);
-
-    await _writeCompletionLogs(client, billId);
-
+    await svc.replaceItems(client, billId, shopId, items);
     await client.query(
-      `UPDATE bills SET grand_total = $1, customer_name = $2 WHERE id = $3`,
-      [total, customer_name || null, billId]
+      `UPDATE bills
+          SET customer_name = $2, order_type = $3, subtotal = $4,
+              discount_amount = $5, coupon_discount = CASE WHEN coupon_code IS NULL THEN coupon_discount ELSE $5 END,
+              grand_total = $6, payment_mode = $7, cash_amount = $8, upi_amount = $9, card_amount = $10,
+              cash_tendered = $11, updated_at = now()
+        WHERE id = $1`,
+      [billId, customer, orderType, subtotal, discount, total,
+       pay.payment_mode, pay.cash_amount, pay.upi_amount, pay.card_amount, tendered]
     );
+    const after = await svc.loadBill(client, billId, shopId);
+    await svc.audit(client, { shopId, billId, action: 'EDITED', reason, details: { before, after }, req });
+  });
 
-    await client.query('COMMIT');
-    res.json({ message: 'Bill updated', bill_id: billId, grand_total: total });
+  const bill = await svc.loadBill(pool, billId, shopId);
+  res.json({ message: 'Bill updated', bill_id: billId, grand_total: bill.grand_total, bill });
+});
 
-  } catch (err) {
-    await client.query('ROLLBACK');
-    console.error('Edit completed bill error:', err);
-    res.status(400).json({
-      success: false,
-      code:    err.code    || 'EDIT_FAILED',
-      message: err.message || 'Bill edit failed',
-      details: err
-    });
-  } finally {
-    client.release();
-  }
-};
-
-/* =========================================================
-   DELETE COMPLETED BILL
-   ========================================================= */
-exports.deleteCompletedBill = async (req, res) => {
-  if (req.role_type !== 'Admin') {
-    return res.status(403).json({ msg: 'Admin access required' });
-  }
-
-  const client = await DB.getClient();
+/* ── Receipt printed: count it so reprints can say DUPLICATE ───────── */
+exports.markPrinted = asyncHandler(async (req, res) => {
   const shopId = req.shop_id;
-  try {
-    const billId = Number(req.params.id);
+  const billId = toId(req.params.id);
+  if (!billId) throw notFoundError('Bill not found');
 
-    await client.query('BEGIN');
-
-    const bill = await client.query(
-      `SELECT id FROM bills WHERE id = $1 AND status = 'COMPLETED' AND shop_id = $2`,
+  const printCount = await withTransaction(async client => {
+    const { rows } = await client.query(
+      `UPDATE bills SET print_count = print_count + 1
+        WHERE id = $1 AND shop_id = $2 AND status IN ('COMPLETED', 'VOID')
+        RETURNING print_count`,
       [billId, shopId]
     );
-    if (!bill.rows.length) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ msg: 'Completed bill not found' });
-    }
+    if (!rows.length) throw notFoundError('Completed bill not found');
+    const count = rows[0].print_count;
+    await svc.audit(client, {
+      shopId, billId, action: count > 1 ? 'REPRINTED' : 'PRINTED', details: { print_count: count }, req
+    });
+    return count;
+  });
 
-    await _restoreCompletedStock(client, billId);
+  res.json({ bill_id: billId, print_count: printCount, duplicate: printCount > 1 });
+});
 
-    await client.query(`DELETE FROM bill_items WHERE bill_id = $1`, [billId]);
-    await client.query(`DELETE FROM stock_logs  WHERE reference_id = $1`, [billId]);
-    await client.query(`DELETE FROM bills        WHERE id = $1`, [billId]);
+/* ── One bill with its audit trail ─────────────────────────────────── */
+exports.getBill = asyncHandler(async (req, res) => {
+  const billId = toId(req.params.id);
+  if (!billId) throw notFoundError('Bill not found');
+  const bill = await svc.loadBill(pool, billId, req.shop_id);
+  if (!bill) throw notFoundError('Bill not found');
 
-    await client.query('COMMIT');
-    res.json({ message: 'Bill deleted and stock restored', bill_id: billId });
+  const { rows } = await pool.query(
+    `SELECT id, action, reason, details, user_name, created_at
+       FROM bill_audit WHERE bill_id = $1 AND shop_id = $2 ORDER BY id`,
+    [billId, req.shop_id]
+  );
+  bill.audit = isManager(req) ? rows : rows.map(({ details, ...r }) => r);
+  res.json(bill);
+});
 
-  } catch (err) {
-    await client.query('ROLLBACK');
-    console.error('Delete completed bill error:', err);
-    res.status(500).json({ msg: err.message || 'Delete failed' });
-  } finally {
-    client.release();
+/* ── Held bills ────────────────────────────────────────────────────── */
+exports.pendingBills = asyncHandler(async (req, res) => {
+  const { rows } = await pool.query(
+    `SELECT ${svc.BILL_COLUMNS} FROM bills b
+      WHERE b.status = 'PENDING' AND b.shop_id = $1
+      ORDER BY b.id DESC
+      LIMIT 500`,
+    [req.shop_id]
+  );
+  res.json(await svc.attachItems(pool, rows));
+});
+
+/* ── Completed / void / cancelled bills, filtered and paged ────────── */
+const LIST_STATUSES = { COMPLETED: ['COMPLETED'], VOID: ['VOID'], CANCELLED: ['CANCELLED'], ALL: ['COMPLETED', 'VOID', 'CANCELLED'] };
+
+exports.completedBills = asyncHandler(async (req, res) => {
+  const q        = req.query;
+  const pageNo   = Math.max(1, parseInt(q.page, 10) || 1);
+  const pageSize = Math.min(200, Math.max(1, parseInt(q.limit, 10) || 20));
+  const statuses = LIST_STATUSES[String(q.status || 'COMPLETED').toUpperCase()];
+  if (!statuses) throw badRequest('INVALID_STATUS', 'status must be COMPLETED, VOID, CANCELLED or ALL');
+
+  const params = [req.shop_id, statuses];
+  let where = `WHERE b.shop_id = $1 AND b.status = ANY($2::text[])`;
+
+  const start = toDate(q.start_date);
+  const end   = toDate(q.end_date);
+  if (start && end) {
+    params.push(start, end);
+    where += ` AND b.created_at >= $${params.length - 1}::date AND b.created_at < ($${params.length}::date + 1)`;
   }
-};
+  const mode = String(q.payment_mode || '').toUpperCase();
+  if (mode) {
+    if (!svc.PAYMENT_MODES.includes(mode)) throw badRequest('INVALID_PAYMENT', 'Unknown payment mode');
+    params.push(mode);
+    where += ` AND b.payment_mode = $${params.length}`;
+  }
+  const orderType = String(q.order_type || '').toUpperCase();
+  if (orderType) {
+    if (!svc.ORDER_TYPES.includes(orderType)) throw badRequest('INVALID_ORDER_TYPE', 'Unknown order type');
+    params.push(orderType);
+    where += ` AND b.order_type = $${params.length}`;
+  }
+  const search = toText(q.search, 100);
+  if (search) {
+    const asId = /^#?\d+$/.test(search) ? Number(search.replace('#', '')) : null;
+    params.push(`%${search.toLowerCase()}%`);
+    where += ` AND (LOWER(COALESCE(b.customer_name, '')) LIKE $${params.length}`;
+    if (asId && asId <= 2147483647) {
+      params.push(asId);
+      where += ` OR b.id = $${params.length} OR b.token_no = $${params.length}`;
+    }
+    where += ')';
+  }
 
+  const { rows: bills } = await pool.query(
+    `SELECT ${svc.BILL_COLUMNS} FROM bills b ${where}
+      ORDER BY b.created_at DESC, b.id DESC
+      LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+    [...params, pageSize, (pageNo - 1) * pageSize]
+  );
+  await svc.attachItems(pool, bills);
+
+  const { rows: agg } = await pool.query(
+    `SELECT COUNT(*)::int AS total,
+            COALESCE(SUM(CASE WHEN b.status = 'COMPLETED' THEN ${svc.paidBy('CASH', 'b.')} END), 0) AS cash_total,
+            COALESCE(SUM(CASE WHEN b.status = 'COMPLETED' THEN ${svc.paidBy('UPI', 'b.')}  END), 0) AS upi_total,
+            COALESCE(SUM(CASE WHEN b.status = 'COMPLETED' THEN ${svc.paidBy('CARD', 'b.')} END), 0) AS card_total,
+            COALESCE(SUM(CASE WHEN b.status = 'COMPLETED' THEN b.grand_total END), 0)            AS grand_total,
+            COALESCE(SUM(CASE WHEN b.status = 'VOID' THEN b.grand_total END), 0)                 AS void_total,
+            COUNT(*) FILTER (WHERE b.status = 'VOID')::int                                       AS void_count
+       FROM bills b ${where}`,
+    params
+  );
+  const s = agg[0];
+
+  res.json({
+    data:       bills,
+    total:      s.total,
+    page:       pageNo,
+    totalPages: Math.ceil(s.total / pageSize),
+    summary: {
+      cash_total:  Number(s.cash_total),
+      upi_total:   Number(s.upi_total),
+      card_total:  Number(s.card_total),
+      grand_total: Number(s.grand_total),
+      void_total:  Number(s.void_total),
+      void_count:  s.void_count
+    }
+  });
+});

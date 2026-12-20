@@ -1,39 +1,41 @@
-const express = require("express");
-const cors = require("cors");
-const helmet = require('helmet');
-const bodyParser = require('body-parser');
+const { createApp } = require("./app");
+const pool = require("./middleware/db");
+const { pendingMigrations } = require("./scripts/migrate");
 
-require("dotenv").config();
+const app  = createApp();
+const port = process.env.PORT || 3000;
 
-const app = express();
-app.set('trust proxy', 1);
-app.use(cors());
-app.use(express.json());
-app.use(helmet());
-app.use(bodyParser.json({ limit: '5mb' }));
-app.use(bodyParser.urlencoded({ limit: '5mb', extended: true }));
-
-require("./baseroute")(app);
-
-
-app.use((req, res, next) => {
-    console.log('Client IP:', req.ip);
-    res.setHeader('Content-Security-Policy', 'default-src *');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'DENY');
-    res.setHeader('X-XSS-Protection', '1; mode=block');
-    next();
+const server = app.listen(port, () => {
+    console.log(`Server is running on port ${port}`);
+    warnIfSchemaOutdated();
 });
 
-app.use((err, req, res, next) => {
-    if (err.status >= 400 && err.status < 500) {
-        console.error(err.message, { stack: err.stack });
-    } else if (err.status >= 500) {
-        console.error(err.message, { stack: err.stack });
+/* The API needs every migration in migrations/; say so loudly if not. */
+async function warnIfSchemaOutdated() {
+    try {
+        const pending = await pendingMigrations(pool);
+        if (pending.length) {
+            console.error(
+                `\n⚠️  Database schema is out of date. Pending migrations:\n   ${pending.join('\n   ')}\n` +
+                `   Run: npm run migrate   (see DEPLOY.md for the safe order)\n`
+            );
+        }
+    } catch (err) {
+        console.error('Could not check database migrations:', err.message);
     }
-    res.status(err.status || 500).send(err.message || 'Internal Server Error');
+}
+
+process.on('unhandledRejection', (reason) => {
+    console.error('Unhandled promise rejection:', reason);
 });
 
-app.listen(process.env.PORT, () => {
-    console.log(`Server is running on port ${process.env.PORT}`);
-});
+/* Finish in-flight requests before exiting (pm2 / systemd restarts). */
+function shutdown(signal) {
+    console.log(`${signal} received, shutting down…`);
+    server.close(() => {
+        pool.end().finally(() => process.exit(0));
+    });
+    setTimeout(() => process.exit(1), 10000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT',  () => shutdown('SIGINT'));

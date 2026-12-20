@@ -1,4 +1,5 @@
 const DB      = require("../middleware/dbFunctions");
+const { paidBy } = require("../services/billing");
 
 /* ─────────────────────────────────────────
    HELPER — resolve the date param
@@ -23,19 +24,17 @@ exports.getDashboardSummary = async (req, res) => {
 
     const sales = await DB.PostgresAny(`
       SELECT
-        COUNT(*)                        AS total_bills,
-        COALESCE(SUM(grand_total), 0)   AS total_sales,
-        COALESCE(SUM(CASE
-          WHEN payment_mode = 'CASH'  THEN grand_total
-          WHEN payment_mode = 'SPLIT' THEN COALESCE(cash_amount, 0)
-          ELSE 0 END), 0) AS cash_total,
-        COALESCE(SUM(CASE
-          WHEN payment_mode = 'UPI'   THEN grand_total
-          WHEN payment_mode = 'SPLIT' THEN COALESCE(upi_amount, 0)
-          ELSE 0 END), 0) AS upi_total
+        COUNT(*) FILTER (WHERE status = 'COMPLETED')                          AS total_bills,
+        COALESCE(SUM(grand_total) FILTER (WHERE status = 'COMPLETED'), 0)     AS total_sales,
+        COALESCE(SUM(${paidBy('CASH')}) FILTER (WHERE status = 'COMPLETED'), 0) AS cash_total,
+        COALESCE(SUM(${paidBy('UPI')})  FILTER (WHERE status = 'COMPLETED'), 0) AS upi_total,
+        COALESCE(SUM(${paidBy('CARD')}) FILTER (WHERE status = 'COMPLETED'), 0) AS card_total,
+        COALESCE(SUM(COALESCE(discount_amount, 0)) FILTER (WHERE status = 'COMPLETED'), 0) AS discount_total,
+        COUNT(*) FILTER (WHERE status = 'VOID')                               AS void_count,
+        COALESCE(SUM(grand_total) FILTER (WHERE status = 'VOID'), 0)          AS void_total
       FROM bills
-      WHERE status = 'COMPLETED'
-        AND DATE(created_at) = ${dateExpr}
+      WHERE status IN ('COMPLETED', 'VOID')
+        AND created_at >= ${dateExpr} AND created_at < ${dateExpr} + 1
         AND shop_id = ${shopParam}
     `, params);
 
@@ -45,56 +44,34 @@ exports.getDashboardSummary = async (req, res) => {
     );
 
     const products = await DB.PostgresAny(
-      `SELECT COUNT(*) FROM products WHERE is_active = true AND shop_id = $1`,
+      `SELECT COUNT(*) AS count,
+              COUNT(*) FILTER (WHERE is_available = false) AS sold_out
+         FROM products WHERE is_active = true AND is_sellable = true AND shop_id = $1`,
       [shopId]
     );
     const categories = await DB.PostgresAny(
       `SELECT COUNT(*) FROM categories WHERE status = true AND shop_id = $1`,
       [shopId]
     );
-    const employees = await DB.PostgresAny(
-      `SELECT COUNT(*) FROM employees WHERE is_active = true AND shop_id = $1`,
-      [shopId]
-    );
 
-    const attendance = await DB.PostgresAny(`
-      SELECT
-        COUNT(*) FILTER (WHERE status = 'P') AS present,
-        COUNT(*) FILTER (WHERE status = 'A') AS absent
-      FROM attendance
-      WHERE date = ${dateExpr} AND shop_id = ${shopParam}
-    `, params);
-
-    const stock = await DB.PostgresAny(`
-      SELECT
-        COUNT(*) AS total_items,
-        COUNT(*) FILTER (WHERE current_qty <= min_qty AND current_qty > 0) AS low_stock,
-        COUNT(*) FILTER (WHERE current_qty <= 0) AS out_of_stock
-      FROM stock_items
-      WHERE is_active = true AND shop_id = $1
-    `, [shopId]);
+    const totalBills = Number(sales[0].total_bills);
+    const totalSales = Number(sales[0].total_sales);
 
     res.json({
-      today_sales:   Number(sales[0].total_sales),
-      today_bills:   Number(sales[0].total_bills),
-      cash_total:    Number(sales[0].cash_total),
-      upi_total:     Number(sales[0].upi_total),
-      pending_bills: Number(pendingBills[0].pending),
+      today_sales:    totalSales,
+      today_bills:    totalBills,
+      avg_bill:       totalBills ? Math.round((totalSales / totalBills) * 100) / 100 : 0,
+      cash_total:     Number(sales[0].cash_total),
+      upi_total:      Number(sales[0].upi_total),
+      card_total:     Number(sales[0].card_total),
+      discount_total: Number(sales[0].discount_total),
+      void_count:     Number(sales[0].void_count),
+      void_total:     Number(sales[0].void_total),
+      pending_bills:  Number(pendingBills[0].pending),
 
-      products:   Number(products[0].count),
-      categories: Number(categories[0].count),
-      employees:  Number(employees[0].count),
-
-      attendance: {
-        present: Number(attendance[0].present),
-        absent:  Number(attendance[0].absent)
-      },
-
-      stock: {
-        total_items:  Number(stock[0].total_items),
-        low_stock:    Number(stock[0].low_stock),
-        out_of_stock: Number(stock[0].out_of_stock)
-      }
+      products:          Number(products[0].count),
+      products_sold_out: Number(products[0].sold_out),
+      categories:        Number(categories[0].count)
     });
 
   } catch (err) {
@@ -248,14 +225,9 @@ exports.getRangeSummary = async (req, res) => {
       SELECT
         COALESCE(SUM(grand_total), 0) AS total_sales,
         COUNT(*)::INT                 AS total_bills,
-        COALESCE(SUM(CASE
-          WHEN payment_mode = 'CASH'  THEN grand_total
-          WHEN payment_mode = 'SPLIT' THEN COALESCE(cash_amount, 0)
-          ELSE 0 END), 0) AS cash_total,
-        COALESCE(SUM(CASE
-          WHEN payment_mode = 'UPI'   THEN grand_total
-          WHEN payment_mode = 'SPLIT' THEN COALESCE(upi_amount, 0)
-          ELSE 0 END), 0) AS upi_total
+        COALESCE(SUM(${paidBy('CASH')}), 0) AS cash_total,
+        COALESCE(SUM(${paidBy('UPI')}), 0)  AS upi_total,
+        COALESCE(SUM(${paidBy('CARD')}), 0) AS card_total
       FROM bills
       WHERE status = 'COMPLETED'
         AND DATE(created_at) BETWEEN $1::date AND $2::date
@@ -308,6 +280,7 @@ exports.getRangeSummary = async (req, res) => {
       total_bills:  Number(sales[0].total_bills),
       cash_total:   Number(sales[0].cash_total),
       upi_total:    Number(sales[0].upi_total),
+      card_total:   Number(sales[0].card_total),
       total_spend:  Number(spend[0].total_spend),
       net_profit:   Number(sales[0].total_sales) - Number(spend[0].total_spend),
       daily_sales:  dailySales,
