@@ -1,6 +1,6 @@
 {
   "name": "kovais-print-bridge",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Local, dependency-free bridge from the POS web page to ESC/POS receipt printers (LAN or USB).",
   "main": "bridge.js",

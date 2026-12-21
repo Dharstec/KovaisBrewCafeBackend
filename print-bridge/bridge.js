@@ -31,7 +31,7 @@ const path         = require('path');
 const crypto       = require('crypto');
 const { execFile } = require('child_process');
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 
 /* ── settings ─────────────────────────────────────────────────────── */
 function loadConfig() {
@@ -145,7 +145,8 @@ function run(cmd, args, timeout) {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { timeout, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
-        const msg = String(stderr || err.message).trim().split('\n').slice(-3).join(' ');
+        const msg = err.killed ? 'Windows timed out. Check the print queue before retrying.'
+          : String(stderr || err.message).trim().split(/\r?\n/).slice(0, 3).join(' ').slice(0, 400);
         reject(new Error(msg || 'Printing failed'));
       } else {
         resolve(String(stdout));
@@ -162,11 +163,13 @@ async function withTempFile(data, fn) {
 }
 
 function printToSystem(name, data) {
-  return withTempFile(data, (file) => {
+  return withTempFile(data, async (file) => {
     if (process.platform === 'win32') {
       const script = path.join(__dirname, 'windows', 'raw-print.ps1');
-      return run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      const answer = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
         '-File', script, '-PrinterName', name, '-Path', file], SPOOL_MS);
+      if (answer.trim() !== 'ok') throw new Error('Windows did not confirm the RAW job. Check the print queue before retrying.');
+      return;
     }
     return run('lp', ['-d', name, '-o', 'raw', file], SPOOL_MS);
   });
@@ -175,7 +178,8 @@ function printToSystem(name, data) {
 async function listPrinters() {
   if (process.platform === 'win32') {
     const out = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      'Get-Printer | Select-Object Name, DriverName, PortName, PrinterStatus | ConvertTo-Json -Compress'], 15000);
+      "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); " +
+      "Get-Printer | Select-Object Name, DriverName, PortName, @{Name='PrinterStatus';Expression={$_.PrinterStatus.ToString()}} | ConvertTo-Json -Compress"], 15000);
     const parsed = out.trim() ? JSON.parse(out) : [];
     return (Array.isArray(parsed) ? parsed : [parsed]).map(p => ({
       name: p.Name, driver: p.DriverName, port: p.PortName, status: String(p.PrinterStatus)
