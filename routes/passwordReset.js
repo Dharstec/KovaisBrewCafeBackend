@@ -4,7 +4,7 @@ const router    = express.Router();
 const {
   forgotPassword, checkResetLink, resetPassword, createResetLink
 } = require('../controllers/passwordReset');
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyManagement, requireAdmin } = require('../middleware/auth');
 
 const perAddress = (limit, message) => rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -26,6 +26,6 @@ router.post('/password/reset/check', linkLimiter,   checkResetLink);
 router.post('/password/reset',       linkLimiter,   resetPassword);
 
 // Admin-only: a link to share with the user (e.g. on WhatsApp)
-router.post('/users/:id/reset-link', verifyToken, requireAdmin, createResetLink);
+router.post('/users/:id/reset-link', verifyManagement, requireAdmin, createResetLink);
 
 module.exports = router;

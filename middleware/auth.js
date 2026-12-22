@@ -32,7 +32,9 @@ async function currentUser(id, shopId) {
   return rows[0] || null;
 }
 
-exports.verifyToken = (req, res, next) => {
+// Ordinary routes are for outlet staff. Only routes explicitly registered
+// for management or platform access may accept a Super Admin session.
+const verify = scope => (req, res, next) => {
   const tokenWithBearer = req.headers["authorization"];
   if (!tokenWithBearer) {
     return res.status(401).json({ success: false, code: 'NO_TOKEN', message: "Please sign in" });
@@ -63,20 +65,22 @@ exports.verifyToken = (req, res, next) => {
       req.token_version = user.token_version;
       req.user_shop_id = user.shop_id ?? null;
 
+      if (req.is_super_admin && scope === 'pos') {
+        return res.status(403).json({ success: false, code: 'PLATFORM_ONLY', message: 'Sign in with an outlet account for shop operations.' });
+      }
       if (!req.is_super_admin && !user.enabled) {
         return res.status(401).json({ success: false, code: 'CAFE_INACTIVE', message: 'Café access has ended. Contact the provider.' });
       }
       // The owner must be able to restore even the last outlet, discover active
       // outlets and change their password without a working till selection.
-      const platformAccess = req.is_super_admin && (req.path.startsWith('/platform/') ||
-        req.path === '/shops' || req.path === '/me/password');
+      const platformAccess = req.is_super_admin && scope === 'platform';
       if (!req.is_super_admin && (!user.selected_shop || user.selected_cafe !== user.cafe_id)) {
         return res.status(401).json({ success: false, code: 'SHOP_INACTIVE', message: 'Your outlet is unavailable. Contact the Super Admin.' });
       }
       if (!platformAccess && (!user.selected_shop || (header !== undefined && requestedShop !== user.selected_shop))) {
         return res.status(403).json({ success: false, code: 'SHOP_UNAVAILABLE', message: 'Choose an active outlet assigned to this account.' });
       }
-      req.menu = user.menu;
+      req.menu = req.is_super_admin ? { side_menu: {} } : user.menu;
       req.shop_id = user.selected_shop;
       req.cafe_id = user.selected_cafe;
       next();
@@ -85,6 +89,10 @@ exports.verifyToken = (req, res, next) => {
     }
   });
 };
+
+exports.verifyToken = verify('pos');
+exports.verifyManagement = verify('management'); // Requires an active outlet
+exports.verifyPlatform = verify('platform'); // Super Admin can work without an outlet
 
 exports.requireSuperAdmin = (req, res, next) => {
   if (!req.is_super_admin) {

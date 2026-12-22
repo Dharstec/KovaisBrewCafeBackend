@@ -17,7 +17,7 @@ async function provision(name, password = ctx.PASSWORD) {
 before(async () => { ctx = await startTestApp(); });
 after(async () => { await ctx.stop(); });
 
-test('create one owner with full shop access, without resetting the password on repeat', async () => {
+test('create one owner for outlet management without resetting the password on repeat', async () => {
   const { id, action } = await provision(email);
   assert.equal(action, 'created');
   assert.equal((await provision(email.toUpperCase(), 'never-used')).action, 'already configured');
@@ -28,6 +28,8 @@ test('create one owner with full shop access, without resetting the password on 
   assert.equal(user.is_super_admin, true);
   assert.equal(user.role_type, 'Admin');
   assert.equal(user.shop_id, null);
+  assert.equal(user.default_shop_id, null);
+  assert.deepEqual(user.menu, { side_menu: {} });
   assert.equal(user.password, undefined);
   const users = await ctx.api('GET', '/api/users', { token });
   assert.equal(users.status, 200);
@@ -38,6 +40,34 @@ test('create one owner with full shop access, without resetting the password on 
     assert.equal(current.body.data.id, shop);
     const edit = await ctx.api('PUT', '/api/shops/' + shop, { token, shop, body: { receipt_footer: 'Come again' } });
     assert.equal(edit.status, 200);
+  }
+});
+
+test('Super Admin can manage outlets and users but cannot read or operate the POS', async () => {
+  const token = (await login(email)).body.data.accessToken;
+  const operations = [
+    ['GET', '/pending'], ['GET', '/completed'], ['GET', '/bills/1'],
+    ['GET', '/dashboard/overview'], ['GET', '/dashboard/summary'],
+    ['GET', '/products'], ['GET', '/products_billing'], ['GET', '/products/1/addons'],
+    ['GET', '/category'], ['GET', '/category_billing'], ['GET', '/coupons'],
+    ['GET', '/reports/sales'], ['GET', '/day-close'], ['GET', '/shop_spend'],
+    ['POST', '/bills/checkout'], ['POST', '/bills/1/print'], ['POST', '/day-close'],
+    ['PATCH', '/products/1/availability'], ['PUT', '/bills/completed/1'], ['DELETE', '/bills/completed/1']
+  ];
+  for (const shop of [undefined, 1, 2]) {
+    for (const path of ['/platform/cafes', '/shops', '/shops/current', '/users', '/roles']) {
+      const result = await ctx.api('GET', '/api' + path, { token, shop });
+      assert.equal(result.status, 200, path);
+    }
+    for (const [method, path] of operations) {
+      const result = await ctx.api(method, '/api' + path, { token, shop });
+      const label = method + ' ' + path + ' outlet ' + shop;
+      assert.equal(result.status, 403, label);
+      assert.equal(result.body.code, 'PLATFORM_ONLY', label);
+    }
+  }
+  for (const as of ['admin', 'manager', 'cashier']) {
+    assert.equal((await ctx.api('GET', '/api/pending', { as })).status, 200);
   }
 });
 

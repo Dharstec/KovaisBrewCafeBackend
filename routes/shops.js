@@ -1,9 +1,9 @@
 const router = require('express').Router();
 const c = require('../controllers/shops');
-const { verifyToken, requireSuperAdmin } = require('../middleware/auth');
+const { verifyManagement, verifyPlatform, requireSuperAdmin } = require('../middleware/auth');
 
-router.get('/shops',         verifyToken, c.getShops);
-router.get('/shops/current', verifyToken, c.getCurrentShop);
-router.put('/shops/:id',     verifyToken, requireSuperAdmin, c.updateShop);
+router.get('/shops',         verifyPlatform, c.getShops);
+router.get('/shops/current', verifyManagement, c.getCurrentShop);
+router.put('/shops/:id',     verifyManagement, requireSuperAdmin, c.updateShop);
 
 module.exports = router;

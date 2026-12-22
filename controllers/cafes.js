@@ -55,7 +55,6 @@ async function audit(client, actorId, cafeId, action, details) {
 }
 
 exports.getCafes = asyncHandler(async (_req, res) => {
-  // Aggregate each set independently so multiple outlets and staff never multiply sales.
   const { rows } = await pool.query(`
     WITH staff AS (
       SELECT u.cafe_id, COUNT(*)::int AS user_count,
@@ -67,23 +66,15 @@ exports.getCafes = asyncHandler(async (_req, res) => {
       SELECT cafe_id, json_agg(json_build_object(
         'id', id, 'name', name, 'code', code, 'is_active', is_active) ORDER BY id) AS shops
         FROM shops GROUP BY cafe_id
-    ), totals AS (
-      SELECT s.cafe_id, COUNT(*)::int AS bill_count, SUM(b.grand_total) AS sales,
-             MAX(COALESCE(b.completed_at, b.created_at)) AS last_sale_at
-        FROM bills b JOIN shops s ON s.id = b.shop_id
-       WHERE b.status = 'COMPLETED'
-       GROUP BY s.cafe_id
     )
     SELECT c.id, c.name, c.plan, c.expires_on, c.is_active,
            COALESCE(c.expires_on < CURRENT_DATE, false) AS expired, c.expires_on - CURRENT_DATE AS days_left,
            a.id AS admin_id, a.email AS admin_email, a.user_name AS admin_name,
-           COALESCE(o.shops, '[]'::json) AS shops, COALESCE(st.user_count, 0) AS user_count,
-           COALESCE(t.bill_count, 0) AS bill_count, COALESCE(t.sales, 0)::float8 AS sales, t.last_sale_at
+           COALESCE(o.shops, '[]'::json) AS shops, COALESCE(st.user_count, 0) AS user_count
       FROM cafes c
       LEFT JOIN staff st ON st.cafe_id = c.id
       LEFT JOIN ${TABLE_USERS} a ON a.id = st.admin_id
       LEFT JOIN outlets o ON o.cafe_id = c.id
-      LEFT JOIN totals t ON t.cafe_id = c.id
      ORDER BY c.id`);
   res.json({ status: 'success', data: rows });
 });

@@ -64,12 +64,12 @@ const login = asyncHandler(async (req, res) => {
     `SELECT u.id, u.role_id, u.user_name, u.password, u.email, u.shop_id, u.token_version, u.is_super_admin,
             r.role_type, r.role_behaviour, r.menu, u.cafe_id, c.name AS cafe_name,
             (c.is_active AND (c.expires_on IS NULL OR c.expires_on >= CURRENT_DATE)) AS enabled,
-            (SELECT min(s.id) FROM shops s WHERE s.cafe_id = c.id AND s.is_active
-              AND ((u.is_super_admin AND r.role_type = 'Admin') OR s.id = u.shop_id)) AS default_shop_id,
+            s.id AS default_shop_id,
             (LOWER(u.email) = LOWER($1)) AS email_match
        FROM ${TABLE_USERS} u
        JOIN ${TABLE_ROLES} r ON r.id = u.role_id AND (r.cafe_id IS NULL OR r.cafe_id = u.cafe_id)
        JOIN cafes c ON c.id = u.cafe_id
+       LEFT JOIN shops s ON s.id = u.shop_id AND s.cafe_id = c.id AND s.is_active
       WHERE LOWER(u.email) = LOWER($1) OR LOWER(u.user_name) = LOWER($1)`,
     [identifier]
   );
@@ -89,7 +89,11 @@ const login = asyncHandler(async (req, res) => {
     throw new AppError(401, 'INVALID_CREDENTIALS', BAD_CREDENTIALS);
   }
 
-  if (!(user.is_super_admin && user.role_type === 'Admin')) {
+  if (user.is_super_admin && user.role_type === 'Admin') {
+    user.shop_id = null;
+    user.default_shop_id = null;
+    user.menu = { side_menu: {} };
+  } else {
     if (!user.enabled) throw new AppError(403, 'CAFE_INACTIVE', 'Café access has ended. Contact the provider.');
     if (!user.default_shop_id) throw new AppError(403, 'SHOP_INACTIVE', 'This outlet is unavailable. Contact the Super Admin.');
   }

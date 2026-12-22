@@ -52,14 +52,16 @@ test('only the Super Admin can list, provision and change café subscriptions', 
   const cafes = await list(platform, ctx.tokens.admin);
   const original = cafes.find(c => c.id === 1);
   assert.deepEqual(original.shops.map(s => s.id), [1, 2]);
-  assert.equal(original.bill_count, 1);
-  assert.equal(original.sales, 140, 'multiple shops and users must not multiply the legacy bill');
+  for (const row of cafes) {
+    for (const field of ['bill_count', 'sales', 'last_sale_at']) {
+      assert.equal(Object.hasOwn(row, field), false, field + ' should stay inside the outlet');
+    }
+  }
   const created = cafes.find(c => c.id === cafe.id);
   assert.equal(created.name, signup.name);
   assert.equal(created.plan, signup.plan);
   assert.equal(created.admin_email, signup.admin_email);
   assert.equal(created.user_count, 2);
-  assert.equal(created.sales, 0);
   assert.equal(created.password, undefined);
   assert.equal((await ctx.api('GET', platform, { token: null })).status, 401);
   for (const token of [legacy, client.accessToken, ctx.tokens.manager, ctx.tokens.cashier]) {

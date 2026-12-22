@@ -6,7 +6,7 @@ const {
   createUser, getUsers, updateUser, deleteUser, revokeSessions,
   getRoles, createRole
 } = require('../controllers/users');
-const { verifyToken, requireAdmin, requireSuperAdmin } = require('../middleware/auth');
+const { verifyManagement, verifyPlatform, requireAdmin, requireSuperAdmin } = require('../middleware/auth');
 
 /* Slow down password guessing: 10 failed sign-ins per 15 minutes per
    address (successful sign-ins are not counted). */
@@ -23,16 +23,16 @@ const loginLimiter = rateLimit({
 router.post('/login', loginLimiter, login);
 
 // Signed-in user
-router.post('/me/password', verifyToken, loginLimiter, changeOwnPassword);
+router.post('/me/password', verifyPlatform, loginLimiter, changeOwnPassword);
 
-router.post('/users/:id/revoke-sessions', verifyToken, requireSuperAdmin, revokeSessions);
+router.post('/users/:id/revoke-sessions', verifyManagement, requireSuperAdmin, revokeSessions);
 
 // Admin-only
-router.post('/create',        verifyToken, requireAdmin, createUser);
-router.get('/users',          verifyToken, requireAdmin, getUsers);
-router.put('/users/:id',      verifyToken, requireAdmin, updateUser);
-router.delete('/users/:id',   verifyToken, requireAdmin, deleteUser);
-router.get('/roles',          verifyToken, requireAdmin, getRoles);
-router.post('/roles',         verifyToken, requireSuperAdmin, createRole);
+router.post('/create',        verifyManagement, requireAdmin, createUser);
+router.get('/users',          verifyManagement, requireAdmin, getUsers);
+router.put('/users/:id',      verifyManagement, requireAdmin, updateUser);
+router.delete('/users/:id',   verifyManagement, requireAdmin, deleteUser);
+router.get('/roles',          verifyManagement, requireAdmin, getRoles);
+router.post('/roles',         verifyManagement, requireSuperAdmin, createRole);
 
 module.exports = router;

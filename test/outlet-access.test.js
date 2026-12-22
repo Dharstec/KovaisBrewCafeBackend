@@ -68,8 +68,9 @@ test('disabling one outlet ends its sessions, keeps its bills and leaves others 
   assert.deepEqual(shops.body.data.map(o => o.id), [2]);
   const cafes = await ctx.api('GET', platform, { token: owner, shop: 1 });
   assert.deepEqual(cafes.body.data[0].shops.map(o => o.is_active), [false, true]);
-  assert.equal(cafes.body.data[0].bill_count, 1);
-  assert.equal(cafes.body.data[0].sales, 140);
+  const bills = await ctx.pool.query(
+    "SELECT id, grand_total::float8 AS total FROM bills WHERE shop_id = 1 AND status = 'COMPLETED'");
+  assert.deepEqual(bills.rows, [{ id: 1, total: 140 }]);
 });
 
 test('the owner can recover after disabling the last outlet and old tokens never revive', async () => {

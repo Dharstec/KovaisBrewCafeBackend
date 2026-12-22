@@ -1,5 +1,19 @@
 # Multi-café POS deployment
 
+## Super Admin panel in version 1.0.3
+
+Super Admin opens **Cafés** and **My account**. Use **Cafés → Outlets → Users**
+for staff and roles or **Details** for outlet information and receipt text.
+The platform login cannot view sales, operate tills or use printer settings.
+Use an assigned outlet account for billing. Verify that an outlet admin can
+sign in before upgrading a till previously run by the platform owner.
+
+For a site already on 1.0.2 with all migrations applied, 1.0.3 has no additional
+database migration. Back up the site, finish or hold open orders, replace and
+restart all API processes, publish the matching web build and update desktop
+clients together. Sign in again. Check that an old billing link takes the owner
+back to **Cafés** and that an outlet account still opens **Billing**.
+
 ## Upgrade an existing multi-café installation to outlet controls
 
 For sites with all six December 20 migrations applied, the only new migration is
@@ -15,7 +29,7 @@ For sites with all six December 20 migrations applied, the only new migration is
    the migration rolls back for review. Assign them to the correct outlet first.
 3. Start every API process with the new code. Check that `/api/health` returns
    HTTP 200 and no pending migrations. Publish the contents of the matching
-   web build's `browser/` folder, then update desktop clients to 1.0.2.
+   web build's `browser/` folder, then update desktop clients to 1.0.3.
 4. Verify outlet assignments in **Cafés → Outlets → Users** before reopening
    the tills. Do not run older API processes alongside this release.
 
@@ -52,20 +66,20 @@ before giving those customers access.
    created. A repeat run preserves the password and refuses to replace another owner.
 5. Sign in with the owner email. **Cafés → Add café** creates a new business, outlet,
    receipt profile and first outlet administrator. **Manage** edits a plan or
-   access date and suspends or restores café access. **Outlets** opens individual
-   tills, staff directories and outlet controls.
+   access date and suspends or restores café access. **Outlets** opens
+   staff directories and outlet controls.
    Use an email to sign in when two cafés have a user with the same name.
 6. Confirm each outlet admin and staff member sees only their assigned outlet.
-   The Super Admin can switch
-   between cafés. Save orders before switching accounts or outlets on a shared
-   computer. Other tabs clear drafts and pending print choices on a switch.
+   The Super Admin can manage multiple cafés. Save orders before changing
+   accounts on a shared computer. Other tabs clear drafts and pending print
+   choices on a switch.
 
 The plan is a label for manual subscription tracking. No cards are charged.
 An empty expiry permits ongoing use. Access runs through the selected date
 on the database calendar, then staff sign-in and authenticated requests stop.
 Suspension and expiry changes invalidate staff sessions. Restoring a suspended
 café with a past expiry still requires a renewal. Access changes are recorded
-in `platform_audit`. The protected owner can change passwords in Settings
+in `platform_audit`. The protected owner can change their password in **My account**
 or use email recovery when configured. Staff cannot issue a reset link for
 the platform owner.
 
