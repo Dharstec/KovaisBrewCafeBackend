@@ -66,8 +66,6 @@ test('sets the password, signs the old session out, and the new password signs i
 
   const user = await findUser(ctx.pool, 'owner@test.local');
   assert.equal(await setPassword(ctx.pool, user.id, 'Brand-new-Pass1'), true);
-  // The API caches users for 30 s; on a server the script runs in another process.
-  require('../middleware/auth').forgetUser(user.id);
 
   assert.equal((await ctx.api('GET', '/api/users', { token: oldToken })).status, 401);
   const oldPassword = await ctx.api('POST', '/api/login', { token: null, body: { login: 'owner', password: ctx.PASSWORD } });

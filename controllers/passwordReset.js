@@ -16,9 +16,8 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const pool   = require('../middleware/db');
 const mailer = require('../services/mailer');
-const { forgetUser } = require('../middleware/auth');
 const { withTransaction } = require('../helpers/tx');
-const { asyncHandler, badRequest, notFoundError, AppError } = require('../helpers/http');
+const { asyncHandler, badRequest, forbidden, notFoundError, AppError } = require('../helpers/http');
 const { toId, toText } = require('../helpers/validate');
 const { checkPasswordStrength } = require('./users');
 
@@ -52,9 +51,15 @@ function appUrl() {
 }
 
 /* A new link for the user; their older unused links stop working. */
-async function createLink(userId, { minutes, createdBy = null, ip = null }) {
+async function createLink(userId, { minutes, createdBy = null, cafeId = null, email = null, ip = null }) {
   const token = crypto.randomBytes(32).toString('base64url');
   const expiresAt = await withTransaction(async (client) => {
+    // Serialize with owner provisioning and bind email links to the current address.
+    const { rows: users } = await client.query(
+      `SELECT is_super_admin, email, cafe_id FROM ${TABLE_USERS} WHERE id = $1 FOR UPDATE`, [userId]);
+    if (!users.length || (!createdBy && users[0].email !== email)) throw notFoundError('User not found');
+    if (createdBy && users[0].is_super_admin) throw forbidden('The Super Admin account is protected');
+    if (createdBy && users[0].cafe_id !== cafeId) throw notFoundError('User not found');
     await client.query(
       `UPDATE password_resets SET revoked_at = NOW()
         WHERE user_id = $1 AND used_at IS NULL AND revoked_at IS NULL`, [userId]);
@@ -78,7 +83,7 @@ async function findLink(token, client = pool, { lock = false } = {}) {
   const { rows } = await client.query(
     `SELECT pr.id, pr.user_id, pr.expires_at, pr.used_at, pr.revoked_at,
             pr.expires_at <= NOW() AS expired,
-            pr.user_token_version <> u.token_version AS stale, u.user_name
+            pr.user_token_version, pr.user_token_version <> u.token_version AS stale, u.user_name
        FROM password_resets pr
        JOIN ${TABLE_USERS} u ON u.id = pr.user_id
       WHERE pr.token_hash = $1
@@ -111,11 +116,11 @@ function resetEmail(user, url) {
   const name = escapeHtml(user.user_name);
   return {
     to: user.email,
-    subject: "Reset your Kovai's Brew Café password",
+    subject: "Reset your Kovais Brew POS password",
     text:
 `Hello ${user.user_name},
 
-Someone asked to reset the password of your Kovai's Brew Café account (${user.user_name}).
+Someone asked to reset the password of your Kovais Brew POS account (${user.user_name}).
 To choose a new password, open this link within ${EMAIL_MINUTES} minutes:
 
 ${url}
@@ -125,7 +130,7 @@ The link works once. If you did not ask for this, ignore this email: your passwo
 `<div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:24px;border:1px solid #e5e5e5;border-radius:10px;color:#333;line-height:1.55">
   <h2 style="margin:0 0 12px;color:#18181b">Reset your password</h2>
   <p>Hello ${name},</p>
-  <p>Someone asked to reset the password of your Kovai's Brew Café account (<b>${name}</b>).
+  <p>Someone asked to reset the password of your Kovais Brew POS account (<b>${name}</b>).
      To choose a new password, open this link within ${EMAIL_MINUTES} minutes:</p>
   <p style="text-align:center;margin:24px 0">
     <a href="${escapeHtml(url)}" style="background:#ea580c;color:#fff;padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:bold">Choose a new password</a>
@@ -159,7 +164,7 @@ const forgotPassword = asyncHandler(async (req, res) => {
           AND created_at > NOW() - make_interval(secs => $2::int) LIMIT 1`,
       [user.id, EMAIL_COOLDOWN]);
     if (recent.length) return; // one e-mail a minute is enough
-    const { token } = await createLink(user.id, { minutes: EMAIL_MINUTES, ip: req.ip });
+    const { token } = await createLink(user.id, { minutes: EMAIL_MINUTES, email: user.email, ip: req.ip });
     await mailer.send(resetEmail(user, `${base}/reset-password?token=${token}`));
   } catch (err) {
     console.error(`[${new Date().toISOString()}] password reset email for user #${user?.id ?? '?'} failed:`, err.message);
@@ -179,11 +184,12 @@ const resetPassword = asyncHandler(async (req, res) => {
     const found = await findLink(req.body?.token, client, { lock: true });
     checkPasswordStrength(password);
     const hash = await bcrypt.hash(password, SALT_ROUNDS);
-    await client.query(
+    const { rowCount } = await client.query(
       `UPDATE ${TABLE_USERS}
           SET password = $2, token_version = token_version + 1, updated_at = NOW()
-        WHERE id = $1`,
-      [found.user_id, hash]);
+        WHERE id = $1 AND token_version = $3`,
+      [found.user_id, hash, found.user_token_version]);
+    if (!rowCount) throw linkError('RESET_LINK_STALE');
     await client.query(`UPDATE password_resets SET used_at = NOW() WHERE id = $1`, [found.id]);
     await client.query(
       `UPDATE password_resets SET revoked_at = NOW()
@@ -191,7 +197,6 @@ const resetPassword = asyncHandler(async (req, res) => {
       [found.user_id, found.id]);
     return found;
   });
-  forgetUser(link.user_id); // their open sessions end now
 
   res.json({
     status: 'success',
@@ -208,7 +213,7 @@ const createResetLink = asyncHandler(async (req, res) => {
   if (!rows.length) throw notFoundError('User not found');
 
   const { token, expiresAt } = await createLink(id, {
-    minutes: ADMIN_HOURS * 60, createdBy: req.user_id, ip: req.ip
+    minutes: ADMIN_HOURS * 60, createdBy: req.user_id, cafeId: req.cafe_id, ip: req.ip
   });
   res.set('Cache-Control', 'no-store');
   res.status(201).json({

@@ -1,3 +1,4 @@
+const { toId } = require('../helpers/validate');
 const jwt  = require("jsonwebtoken");
 const pool = require("./db");
 require('dotenv').config();
@@ -9,36 +10,28 @@ const TABLE_ROLES = process.env.TABLE_ROLES || 'roles';
    Who is calling. A valid signature is not enough: the user
    must still exist and the token's version must match, so
    deleting a user or changing their password / role / shop
-   ends their sessions. Looked-up users are cached briefly.
+   ends their sessions. Read the user on each request so sign-out and
+   owner changes also take effect across other API processes.
    ───────────────────────────────────────────────────────── */
-const USER_TTL_MS = 30 * 1000;
-const userCache = new Map(); // user id -> { user, at }
-
-async function currentUser(id) {
-  const hit = userCache.get(id);
-  if (hit && Date.now() - hit.at < USER_TTL_MS) return hit.user;
+// The requested outlet is only a selector. The user's database record
+// determines the café and whether switching between cafés is allowed.
+async function currentUser(id, shopId) {
   const { rows } = await pool.query(
-    `SELECT u.id, u.user_name, u.email, u.shop_id, u.token_version, r.role_type
+    `SELECT u.id, u.user_name, u.email, u.shop_id, u.token_version, u.is_super_admin,
+            u.cafe_id, r.role_type, r.menu, s.id AS selected_shop, s.cafe_id AS selected_cafe,
+            (c.is_active AND (c.expires_on IS NULL OR c.expires_on >= CURRENT_DATE)) AS enabled
        FROM ${TABLE_USERS} u
-       JOIN ${TABLE_ROLES} r ON r.id = u.role_id
+       JOIN cafes c ON c.id = u.cafe_id
+       JOIN ${TABLE_ROLES} r ON r.id = u.role_id AND (r.cafe_id IS NULL OR r.cafe_id = u.cafe_id)
+       LEFT JOIN shops s ON s.is_active AND s.id = CASE WHEN r.role_type = 'Admin'
+         THEN COALESCE($2::int, (SELECT min(id) FROM shops WHERE cafe_id = u.cafe_id AND is_active))
+         ELSE u.shop_id END
       WHERE u.id = $1`,
-    [id]
+    [id, shopId]
   );
-  const user = rows[0] || null;
-  userCache.set(id, { user, at: Date.now() });
-  return user;
+  return rows[0] || null;
 }
 
-/** Drop a user from the cache after changing or deleting them. */
-exports.forgetUser = (id) => { userCache.delete(Number(id)); };
-
-/* ─────────────────────────────────────────────────────────
-   verifyToken
-   Sets req.user_id, req.user_name, req.email, req.role_type,
-   req.user_shop_id and the EFFECTIVE shop, req.shop_id:
-     • Admin  → X-Shop-Id header, falls back to shop 1
-     • others → always their own shop
-   ───────────────────────────────────────────────────────── */
 exports.verifyToken = (req, res, next) => {
   const tokenWithBearer = req.headers["authorization"];
   if (!tokenWithBearer) {
@@ -55,7 +48,7 @@ exports.verifyToken = (req, res, next) => {
       return res.status(401).json({ success: false, code: 'SESSION_EXPIRED', message: "Your session has expired. Please sign in again." });
     }
     try {
-      const user = await currentUser(Number(decoded.user_id));
+      const user = await currentUser(Number(decoded.user_id), toId(req.headers['x-shop-id']));
       if (!user || (decoded.tv ?? 0) !== user.token_version) {
         return res.status(401).json({ success: false, code: 'SESSION_EXPIRED', message: "Your session has ended. Please sign in again." });
       }
@@ -64,19 +57,32 @@ exports.verifyToken = (req, res, next) => {
       req.user_name    = user.user_name;
       req.email        = user.email;
       req.role_type    = user.role_type;
+      req.is_super_admin = user.role_type === 'Admin' && user.is_super_admin === true;
+      req.token_version = user.token_version;
       req.user_shop_id = user.shop_id ?? null;
 
-      if (user.role_type === 'Admin') {
-        const headerShopId = parseInt(req.headers['x-shop-id'], 10);
-        req.shop_id = Number.isInteger(headerShopId) && headerShopId > 0 ? headerShopId : (user.shop_id || 1);
-      } else {
-        req.shop_id = user.shop_id || 1;
+      if (!req.is_super_admin && !user.enabled) {
+        return res.status(401).json({ success: false, code: 'CAFE_INACTIVE', message: 'Café access has ended. Contact the provider.' });
       }
+      if (!(req.is_super_admin && req.path.startsWith('/platform/')) &&
+          (!user.selected_shop || (!req.is_super_admin && user.selected_cafe !== user.cafe_id))) {
+        return res.status(403).json({ success: false, code: 'FORBIDDEN', message: 'Choose a shop assigned to this account.' });
+      }
+      req.menu = user.menu;
+      req.shop_id = user.selected_shop;
+      req.cafe_id = user.selected_cafe;
       next();
     } catch (e) {
       next(e);
     }
   });
+};
+
+exports.requireSuperAdmin = (req, res, next) => {
+  if (!req.is_super_admin) {
+    return res.status(403).json({ success: false, code: 'FORBIDDEN', message: 'Super Admin access required' });
+  }
+  next();
 };
 
 /* Admin-only guard — use after verifyToken */
@@ -102,30 +108,9 @@ exports.isManager = (req) => req.role_type === 'Admin' || req.role_type === 'Man
    Server-side twin of the menu switches the UI already uses
    (roles.menu.side_menu.<key>), so an API call cannot reach a
    screen the user's role does not show. Admin always passes.
-   Role menus are cached for a minute.
+   The role is read by ID on every request because names can repeat across cafés.
    ───────────────────────────────────────────────────────── */
-const MENU_TTL_MS = 60 * 1000;
-const menuCache = new Map(); // role_type -> { menu, at }
-
-async function roleMenu(roleType) {
-  const hit = menuCache.get(roleType);
-  if (hit && Date.now() - hit.at < MENU_TTL_MS) return hit.menu;
-  const { rows } = await pool.query(
-    `SELECT menu FROM ${TABLE_ROLES} WHERE role_type = $1 LIMIT 1`,
-    [roleType]
-  );
-  const menu = rows[0]?.menu || null;
-  menuCache.set(roleType, { menu, at: Date.now() });
-  return menu;
-}
-
-exports.requireMenu = (key) => async (req, res, next) => {
-  if (req.role_type === 'Admin') return next();
-  try {
-    const menu = await roleMenu(req.role_type);
-    if (menu?.side_menu?.[key] === true) return next();
-    return res.status(403).json({ success: false, code: 'FORBIDDEN', message: 'Your role does not have access to this' });
-  } catch (err) {
-    next(err);
-  }
+exports.requireMenu = key => (req, res, next) => {
+  if (req.role_type === 'Admin' || req.menu?.side_menu?.[key] === true) return next();
+  return res.status(403).json({ success: false, code: 'FORBIDDEN', message: 'Your role does not have access to this' });
 };

@@ -4,16 +4,18 @@ const pool = require("../middleware/db");
 const { asyncHandler, badRequest, notFoundError } = require("../helpers/http");
 const { toId, toText } = require("../helpers/validate");
 
-const SHOP_COLUMNS = `id, code, name, address, phone, gstin, fssai_no,
+const SHOP_COLUMNS = `id, cafe_id, code, name, address, phone, gstin, fssai_no,
                       receipt_title, receipt_footer, receipt_social, is_active`;
 
 const GSTIN_RX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
 const FSSAI_RX = /^[0-9]{14}$/;
 const PHONE_RX = /^[0-9+()\-\s]{6,30}$/;
 
-exports.getShops = asyncHandler(async (_req, res) => {
+exports.getShops = asyncHandler(async (req, res) => {
   const { rows } = await pool.query(
-    `SELECT ${SHOP_COLUMNS} FROM shops WHERE is_active = true ORDER BY id`);
+    `SELECT ${SHOP_COLUMNS}, (SELECT c.name FROM cafes c WHERE c.id = shops.cafe_id) AS cafe_name
+       FROM shops WHERE is_active AND ($1 OR cafe_id = $2) AND ($3 OR id = $4) ORDER BY id`,
+    [req.is_super_admin, req.cafe_id, req.role_type === 'Admin', req.shop_id]);
   res.json({ status: 'success', data: rows });
 });
 
@@ -55,8 +57,8 @@ exports.updateShop = asyncHandler(async (req, res) => {
   if (!cols.length) throw badRequest('NOTHING_TO_UPDATE', 'Nothing to update');
   const { rows } = await pool.query(
     `UPDATE shops SET ${cols.map((c, i) => `${c} = $${i + 2}`).join(', ')}, updated_at = now()
-      WHERE id = $1 RETURNING ${SHOP_COLUMNS}`,
-    [id, ...cols.map(c => out[c])]
+      WHERE id = $1 AND cafe_id = $${cols.length + 2} RETURNING ${SHOP_COLUMNS}`,
+    [id, ...cols.map(c => out[c]), req.cafe_id]
   );
   if (!rows.length) throw notFoundError('Shop not found');
   res.json({ status: 'success', data: rows[0] });

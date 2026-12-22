@@ -4,8 +4,10 @@
   "main": "server.js",
   "scripts": {
     "start": "nodemon server.js",
+    "start:local": "node scripts/local-pos.js",
     "start:prod": "node server.js",
     "migrate": "node scripts/migrate.js",
+    "super-admin": "node scripts/super-admin.js",
     "set-password": "node scripts/set-password.js",
     "test": "node --test --test-concurrency=1 test/*.test.js"
   },

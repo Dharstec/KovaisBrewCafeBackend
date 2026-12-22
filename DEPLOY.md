@@ -1,4 +1,57 @@
-# Deploying the POS upgrade (December 2026)
+# Multi-café POS deployment
+
+## Upgrade a running POS to the platform panel
+
+Use the backend's production configuration and take a backup as described below.
+All existing outlets, users and custom roles stay together as the original café.
+If your existing outlets belong to unrelated customers, separate those records
+before giving those customers access.
+
+1. Get the updated backend and web builds from the Gokul branches. Check the database
+   target and pending updates with `npm run migrate -- --status`.
+2. Run `npm run migrate -- --to 2026-12-20_01_tenants` before restarting the API.
+   This applies the two platform migrations on a current POS without archiving tables.
+   On older pre-POS installations follow the full rollout below.
+3. Restart **every** backend process with the new code. Deploy the new web build
+   and install the updated desktop app. Allow the web origin and `kbc://app` if
+   you restrict CORS. The API health endpoint should return HTTP 200 on a fully
+   upgraded installation.
+4. From the backend directory on the server run `npm run super-admin -- <owner-email>`.
+   Enter a private password twice at the hidden prompts. A matching email is promoted
+   in place and its previous sessions and reset links expire. Otherwise an account is
+   created. A repeat run preserves the password and refuses to replace another owner.
+5. Sign in with the owner email. **Cafés → Add café** creates a new business, outlet,
+   receipt profile and administrator. **Manage** edits a plan or access date, adds an
+   outlet, opens a till or its users, and suspends or restores staff access.
+   Use an email to sign in when two cafés have a user with the same name.
+6. Confirm each client sees only its own outlets. An Admin can manage all outlets
+   for that café. Other staff are assigned to one outlet. A Super Admin can switch
+   between cafés. Save orders before switching accounts or outlets on a shared
+   computer. Other tabs clear drafts and pending print choices on a switch.
+
+The plan is a label for manual subscription tracking. No cards are charged.
+An empty expiry permits ongoing use. Access runs through the selected date
+on the database calendar, then staff sign-in and authenticated requests stop.
+Suspension and expiry changes invalidate staff sessions. Restoring a suspended
+café with a past expiry still requires a renewal. Access changes are recorded
+in `platform_audit`. The protected owner can change passwords in Settings
+or use email recovery when configured. Staff cannot issue a reset link for
+the platform owner.
+
+**Rollback caution** Once separate customers are onboarded, keep all
+tenant-aware access checks in place. An older server allows administrators
+to access all shops. Stop service and restore the matching backup if necessary.
+
+## Review on a development Mac
+
+Build with `npm run build -- --configuration local` in the frontend.
+Run `npm run start:local` in the adjacent backend and open
+[the local sign-in page](http://127.0.0.1:4270/login).
+This mode accepts a local PostgreSQL host only and disables outgoing email.
+Changes persist in the configured local database. The normal web and desktop
+builds use the hosted API.
+
+## Full POS upgrade for legacy installations
 
 This release removes Stock, Targets, Attendance, Advance, Salary and Employees,
 replaces admin e-mail OTP with username + password for everyone, adds password
@@ -6,12 +59,14 @@ reset links (by e-mail, or made by an admin), and adds the POS core: one-step ch
 daily token numbers, voids with reasons, an audit trail, reprints marked
 DUPLICATE, day close (Z report), reports, and receipt details per shop.
 
-Four database migrations go with it. They run in two steps around the
+Six database migrations go with it. They run in two steps around the
 backend deploy, so the shop never runs code that does not match the database.
 
 | Migration | What it does | When |
 |---|---|---|
 | `2026-12-20_01_pos_core` | Adds columns and tables only. The old backend keeps working. | **Before** the new backend |
+| `2026-12-20_01_super_admin` | Adds the protected owner flag and one-owner limit. | **Before** the new backend |
+| `2026-12-20_01_tenants` | Groups existing shops and users under the original café and enables platform subscriptions and auditing. | **Before** the new backend |
 | `2026-12-20_02_archive_inventory_hr` | Moves the stock / HR tables, with all their rows, into the `archive` schema. Nothing is deleted. | **After** the new backend |
 | `2026-12-20_03_drop_login_otp` | Drops the two unused OTP columns on `users`. | **After** the new backend |
 | `2026-12-20_04_password_resets` | Adds the table for password reset links. Nothing else changes. | With 02 and 03 (any time is safe) |
@@ -42,8 +97,8 @@ On the backend server, in this folder, with the production `.env` in place:
 
 ```sh
 npm install                          # package-lock.json is not kept in git here
-npm run migrate -- --status          # shows the four as pending
-npm run migrate -- --to 2026-12-20_01
+npm run migrate -- --status          # review pending changes
+npm run migrate -- --to 2026-12-20_01_tenants
 ```
 
 The running (old) backend is not affected.
@@ -83,10 +138,9 @@ when you pass the command on the `ssh` line itself, add `-t`.
 
 ## 3. Deploy the new backend
 
-Only after step 2. On a database without migration 01 the new backend cannot
+Only after step 2. On a database missing the first three migrations the new backend cannot
 sign anyone in: the POS shows "Something went wrong" and the server log has
-`column u.token_version does not exist`. If that happens, take the backup from
-step 1 and run `npm run migrate` on the server straight away. No restart is needed.
+`column u.token_version does not exist`. If that happens, check the backup from step 1 and apply the missing pre-deployment migrations.
 
 Restart it the way you do today (for example `pm2 restart <app>` or your
 service manager). Then check:
@@ -175,8 +229,7 @@ Each till chooses how it prints under **Settings → Printer (this device)**:
 
 ## If something goes wrong
 
-* **Before step 5:** redeploy the old backend and frontend. Migration 01 only
-  added things, so the old version runs as before.
+* **Before step 5 and before adding any new customers**, you can redeploy the previous backend and frontend.
 * **After step 5:** each archived table can be moved back with
   `ALTER TABLE archive.<table> SET SCHEMA public;` (full instructions are at the
   top of `migrations/2026-12-20_02_archive_inventory_hr.sql`), or restore the

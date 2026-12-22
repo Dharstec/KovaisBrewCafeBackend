@@ -165,4 +165,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { migrate, pendingMigrations, listMigrationFiles, status };
+module.exports = { migrate, pendingMigrations, listMigrationFiles, status, clientFromEnv };

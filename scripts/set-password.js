@@ -8,7 +8,7 @@
    on screen or in shell history. Useful the first time admins sign in
    with a password (they used e-mail OTP before), or when anyone forgets
    theirs. Once the 2026-12-20 migrations have run, the user's other
-   sessions also end, within 30 seconds (the API caches users that long).
+   sessions also end on their next request.
 
    While typing: Backspace deletes, Ctrl+U clears, Ctrl+C cancels.
    ───────────────────────────────────────────────────────────────────── */
@@ -164,7 +164,7 @@ async function main() {
 
     const signedOut = await setPassword(client, user.id, await choosePassword());
     console.log(`Password updated. Sign in as "${user.user_name}" or "${user.email}".`
-      + (signedOut ? ' Their other sessions end within 30 seconds.' : ''));
+      + (signedOut ? ' Their other sessions have ended.' : ''));
   } finally {
     await client.end();
   }
@@ -177,4 +177,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createHiddenLine, passwordProblem, findUser, setPassword };
+module.exports = { createHiddenLine, passwordProblem, choosePassword, findUser, setPassword };

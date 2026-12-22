@@ -22,6 +22,8 @@ after(async () => {
 test('all versioned migrations apply in order', () => {
   assert.deepEqual(applied, [
     '2026-12-20_01_pos_core',
+    '2026-12-20_01_super_admin',
+    '2026-12-20_01_tenants',
     '2026-12-20_02_archive_inventory_hr',
     '2026-12-20_03_drop_login_otp',
     '2026-12-20_04_password_resets'

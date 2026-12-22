@@ -3,10 +3,10 @@ const rateLimit = require('express-rate-limit');
 const router    = express.Router();
 const {
   login, changeOwnPassword,
-  createUser, getUsers, updateUser, deleteUser,
+  createUser, getUsers, updateUser, deleteUser, revokeSessions,
   getRoles, createRole
 } = require('../controllers/users');
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireSuperAdmin } = require('../middleware/auth');
 
 /* Slow down password guessing: 10 failed sign-ins per 15 minutes per
    address (successful sign-ins are not counted). */
@@ -24,6 +24,8 @@ router.post('/login', loginLimiter, login);
 
 // Signed-in user
 router.post('/me/password', verifyToken, loginLimiter, changeOwnPassword);
+
+router.post('/users/:id/revoke-sessions', verifyToken, requireSuperAdmin, revokeSessions);
 
 // Admin-only
 router.post('/create',        verifyToken, requireAdmin, createUser);

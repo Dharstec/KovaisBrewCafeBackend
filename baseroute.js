@@ -15,6 +15,7 @@ const spend        = require("./routes/spend");
 module.exports = function (app) {
     app.use("/", indexRoute);
     app.use("/api", users);
+    app.use("/api", require('./routes/cafes'));
     app.use("/api", passwordReset);
     app.use("/api", shops);
     app.use("/api", products);
