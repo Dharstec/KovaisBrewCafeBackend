@@ -33,6 +33,6 @@ router.get('/users',          verifyToken, requireAdmin, getUsers);
 router.put('/users/:id',      verifyToken, requireAdmin, updateUser);
 router.delete('/users/:id',   verifyToken, requireAdmin, deleteUser);
 router.get('/roles',          verifyToken, requireAdmin, getRoles);
-router.post('/roles',         verifyToken, requireAdmin, createRole);
+router.post('/roles',         verifyToken, requireSuperAdmin, createRole);
 
 module.exports = router;

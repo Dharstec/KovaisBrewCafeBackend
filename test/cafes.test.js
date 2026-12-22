@@ -37,7 +37,7 @@ async function createStaff(token, name, role_id, shop_id) {
 
 before(async () => {
   ctx = await startTestApp();
-  await ctx.pool.query('UPDATE users SET is_super_admin = true WHERE id = 1');
+  await ctx.pool.query('UPDATE users SET is_super_admin = true, shop_id = NULL WHERE id = 1');
   const created = await ctx.api('POST', platform, { as: 'admin', body: signup });
   assert.equal(created.status, 201, created.body.message);
   cafe = created.body.data;
@@ -83,28 +83,30 @@ test('a new café gets its own admin, default shop and staff, preserving both le
   assert.equal(user.default_shop_id, cafe.shop_id);
   assert.equal(cashier.user_data.cafe_id, cafe.id);
   assert.equal(cashier.user_data.shop_id, cafe.shop_id);
-  assert.deepEqual((await list('/api/shops', legacy)).map(s => s.id), [1, 2]);
+  assert.equal(user.shop_id, cafe.shop_id);
+  assert.deepEqual((await list('/api/shops', legacy)).map(s => s.id), [1]);
   assert.deepEqual((await list('/api/shops', ctx.tokens.cashier)).map(s => s.id), [1]);
   assert.deepEqual((await list('/api/shops', token)).map(s => s.id), [cafe.shop_id]);
   const current = await ctx.api('GET', '/api/shops/current', { token });
   assert.equal(current.body.data.id, cafe.shop_id);
   const originalStaff = await list('/api/users', legacy);
-  assert.ok(originalStaff.some(u => u.id === 4));
+  assert.ok(!originalStaff.some(u => u.id === 4));
   assert.ok(!originalStaff.some(u => [user.id, cashier.user_data.id].includes(u.id)));
   const staff = await list('/api/users', token);
-  assert.deepEqual(staff.map(u => u.id).sort((a, b) => a - b), [user.id, cashier.user_data.id]);
+  assert.deepEqual(staff.map(u => u.id), [cashier.user_data.id]);
 });
 
-test('admins may select only their own outlets and cashiers always keep their assigned shop', async () => {
+test('only the Super Admin can switch outlets', async () => {
   for (const [token, shop] of [
-    [client.accessToken, 1], [client.accessToken, 2], [legacy, cafe.shop_id]
+    [client.accessToken, 1], [client.accessToken, 2], [legacy, cafe.shop_id],
+    [legacy, 2], [ctx.tokens.cashier, cafe.shop_id], [cashier.accessToken, 1]
   ]) {
     assert.equal((await ctx.api('GET', '/api/products_billing', { token, shop })).status, 403);
   }
   for (const [token, shop, own] of [
     [ctx.tokens.admin, cafe.shop_id, cafe.shop_id],
-    [legacy, 2, 2], [client.accessToken, cafe.shop_id, cafe.shop_id],
-    [ctx.tokens.cashier, cafe.shop_id, 1], [cashier.accessToken, 1, cafe.shop_id]
+    [ctx.tokens.admin, 2, 2], [client.accessToken, cafe.shop_id, cafe.shop_id],
+    [ctx.tokens.cashier, 1, 1], [cashier.accessToken, cafe.shop_id, cafe.shop_id]
   ]) {
     const r = await ctx.api('GET', '/api/shops/current', { token, shop });
     assert.equal(r.status, 200);
@@ -119,8 +121,12 @@ test('shop edits, staff changes and password links stay within the requesting ca
   const edited = await ctx.api('PUT', '/api/shops/' + cafe.shop_id, {
     token, body: { receipt_footer: 'River Cafe' }
   });
-  assert.equal(edited.status, 200);
-  assert.equal(edited.body.data.receipt_footer, 'River Cafe');
+  assert.equal(edited.status, 403);
+  const byOwner = await ctx.api('PUT', '/api/shops/' + cafe.shop_id, {
+    as: 'admin', shop: cafe.shop_id, body: { receipt_footer: 'River Cafe' }
+  });
+  assert.equal(byOwner.status, 200);
+  assert.equal(byOwner.body.data.receipt_footer, 'River Cafe');
   const renamed = await ctx.api('PUT', '/api/users/' + cashier.user_data.id, {
     token, body: { user_name: 'riverstaff' }
   });
@@ -148,16 +154,18 @@ test('shop edits, staff changes and password links stay within the requesting ca
   }
 });
 
-test('a second outlet is available to its café admin and recorded in the platform audit', async () => {
+test('a second outlet is visible only to the owner and its own staff and recorded in the audit', async () => {
   const r = await ctx.api('POST', platform + '/' + cafe.id + '/shops', {
     as: 'admin', body: { name: 'Riverside Kiosk' }
   });
   assert.equal(r.status, 201);
   const shop = r.body.data.id;
-  assert.deepEqual((await list('/api/shops', client.accessToken)).map(s => s.id), [cafe.shop_id, shop]);
+  assert.equal(r.body.data.is_active, true);
+  assert.deepEqual((await list('/api/shops', client.accessToken)).map(s => s.id), [cafe.shop_id]);
   assert.deepEqual((await list('/api/shops', cashier.accessToken)).map(s => s.id), [cafe.shop_id]);
   assert.equal((await ctx.api('GET', '/api/shops/current', { token: legacy, shop })).status, 403);
-  const current = await ctx.api('GET', '/api/shops/current', { token: client.accessToken, shop });
+  assert.equal((await ctx.api('GET', '/api/shops/current', { token: client.accessToken, shop })).status, 403);
+  const current = await ctx.api('GET', '/api/shops/current', { as: 'admin', shop });
   assert.equal(current.body.data.name, 'Riverside Kiosk');
   const { rows } = await ctx.pool.query(
     'SELECT actor_id, action, details FROM platform_audit WHERE cafe_id = $1 ORDER BY id', [cafe.id]);
@@ -169,13 +177,13 @@ test('a second outlet is available to its café admin and recorded in the platfo
 
 test('custom roles with the same name have separate membership and menu permissions', async () => {
   const river = client.accessToken;
-  async function addRole(token) {
-    const r = await ctx.api('POST', '/api/roles', { token, body: { role_type: 'Barista' } });
+  async function addRole(shop) {
+    const r = await ctx.api('POST', '/api/roles', { as: 'admin', shop, body: { role_type: 'Barista' } });
     assert.equal(r.status, 201, r.body.message);
     return r.body.data.id;
   }
-  const first = await addRole(legacy);
-  const second = await addRole(river);
+  const first = await addRole(1);
+  const second = await addRole(cafe.shop_id);
   assert.notEqual(first, second);
   for (const [token, ownRole, otherRole, ownShop, otherShop] of [
     [legacy, first, second, 1, cafe.shop_id], [river, second, first, cafe.shop_id, 1]

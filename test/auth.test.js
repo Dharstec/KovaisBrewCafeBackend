@@ -96,12 +96,13 @@ test('role guards are enforced by the API, not only the UI', async () => {
   assert.equal((await ctx.api('PUT', '/api/shops/1', { as: 'cashier', body: { phone: '123456' } })).status, 403);
 });
 
-test('a cashier cannot reach another shop with X-Shop-Id', async () => {
-  const r = await ctx.api('GET', '/api/products_billing', { as: 'cashier', shop: 2 });
-  assert.equal(r.status, 200);
-  assert.ok(r.body.every(p => p.name !== 'Brownie'));
-  const admin = await ctx.api('GET', '/api/products_billing', { as: 'admin', shop: 2 });
-  assert.deepEqual(admin.body.map(p => p.name), ['Brownie']);
+test('outlet staff and admins cannot select another outlet, even in the same café', async () => {
+  for (const as of ['cashier', 'manager', 'admin']) {
+    const r = await ctx.api('GET', '/api/products_billing', { as, shop: 2 });
+    assert.equal(r.status, 403);
+    const own = await ctx.api('GET', '/api/products_billing', { as, shop: 1 });
+    assert.ok(own.body.every(p => p.name !== 'Brownie'));
+  }
 });
 
 test('requests without a token are refused; unknown routes answer JSON 404', async () => {

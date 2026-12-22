@@ -118,10 +118,7 @@ async function createTestDatabase() {
     await c.query(fs.readFileSync(path.join(ROOT, 'db', 'baseline_schema.sql'), 'utf8'));
     await seedLegacy(c);
     const { migrate } = require('../../scripts/migrate');
-    const applied = await migrate(c, { log: () => {} });
-    // Admins belong to no shop once users.shop_id is nullable.
-    await c.query(`UPDATE users SET shop_id = NULL WHERE id = 1`);
-    return applied;
+    return await migrate(c, { log: () => {} });
   } finally {
     await c.end();
   }

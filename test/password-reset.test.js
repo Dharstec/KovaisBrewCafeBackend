@@ -113,7 +113,11 @@ test('admin link: admins only, valid for 24 hours, works once', async () => {
   assert.equal((await ctx.api('POST', '/api/users/4/reset-link', { token: null })).status, 401);
   assert.equal((await ctx.api('POST', '/api/users/999999/reset-link', { as: 'admin' })).status, 404);
 
+  assert.equal((await ctx.api('POST', '/api/users/4/reset-link', { as: 'admin' })).status, 404);
+  assert.equal((await ctx.api('POST', '/api/users/1/reset-link', { as: 'admin' })).status, 404);
+  await ctx.pool.query('UPDATE users SET is_super_admin = true, shop_id = NULL WHERE id = 1');
   const made = await ctx.api('POST', '/api/users/4/reset-link', { as: 'admin' });
+  await ctx.pool.query('UPDATE users SET is_super_admin = false, shop_id = 1 WHERE id = 1');
   assert.equal(made.status, 201);
   const { token, expires_at, user_name } = made.body.data;
   assert.equal(user_name, 'cashier2');

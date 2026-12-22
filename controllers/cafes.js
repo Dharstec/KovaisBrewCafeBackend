@@ -44,7 +44,7 @@ async function insertShop(client, cafeId, { name, address, phone }) {
   const { rows } = await client.query(
     `INSERT INTO shops (cafe_id, code, name, phone, address, is_active, receipt_title, receipt_footer)
      VALUES ($1, $2, $3, $4, $5, true, $3, 'Thank you! Visit again')
-     RETURNING id, name, code`, [cafeId, code, name, phone, address]);
+     RETURNING id, name, code, is_active`, [cafeId, code, name, phone, address]);
   return rows[0];
 }
 
@@ -64,8 +64,9 @@ exports.getCafes = asyncHandler(async (_req, res) => {
        WHERE NOT u.is_super_admin
        GROUP BY u.cafe_id
     ), outlets AS (
-      SELECT cafe_id, json_agg(json_build_object('id', id, 'name', name, 'code', code) ORDER BY id) AS shops
-        FROM shops WHERE is_active GROUP BY cafe_id
+      SELECT cafe_id, json_agg(json_build_object(
+        'id', id, 'name', name, 'code', code, 'is_active', is_active) ORDER BY id) AS shops
+        FROM shops GROUP BY cafe_id
     ), totals AS (
       SELECT s.cafe_id, COUNT(*)::int AS bill_count, SUM(b.grand_total) AS sales,
              MAX(COALESCE(b.completed_at, b.created_at)) AS last_sale_at
@@ -112,8 +113,8 @@ exports.createCafe = asyncHandler(async (req, res) => {
     const shop = await insertShop(client, id, outlet);
     const { rows: admins } = await client.query(
       `INSERT INTO ${TABLE_USERS} (cafe_id, shop_id, role_id, user_name, email, password, is_super_admin, created_at)
-       VALUES ($1, NULL, $2, $3, $4, $5, false, NOW()) RETURNING id`,
-      [id, roles[0].id, adminName, email, hash]);
+       VALUES ($1, $2, $3, $4, $5, $6, false, NOW()) RETURNING id`,
+      [id, shop.id, roles[0].id, adminName, email, hash]);
     const adminId = admins[0].id;
     await audit(client, req.user_id, id, 'CAFE_CREATED', {
       shop_id: shop.id, admin_id: adminId, plan, expires_on: expiresOn
@@ -172,4 +173,35 @@ exports.createShop = asyncHandler(async (req, res) => {
     return shop;
   });
   res.status(201).json({ status: 'success', data });
+});
+
+// Keep disabled shops in the platform directory. No bills, staff or
+// configuration are removed, and re-enabling never revives old sessions.
+exports.setShopAccess = asyncHandler(async (req, res) => {
+  const cafeId = toId(req.params.id);
+  const shopId = toId(req.params.shopId);
+  if (!cafeId || !shopId) throw notFoundError('Outlet not found');
+  const body = req.body || {};
+  if (typeof body.is_active !== 'boolean' || Object.keys(body).length !== 1) {
+    throw badRequest('INVALID_STATUS', 'Set is_active to true or false only');
+  }
+
+  const data = await withTransaction(async client => {
+    const { rows: [shop] } = await client.query(
+      'SELECT id, name, code, is_active FROM shops WHERE cafe_id = $1 AND id = $2 FOR UPDATE',
+      [cafeId, shopId]);
+    if (!shop) throw notFoundError('Outlet not found');
+    if (shop.is_active === body.is_active) return shop;
+    await client.query(
+      'UPDATE shops SET is_active = $1, updated_at = NOW() WHERE id = $2 AND cafe_id = $3',
+      [body.is_active, shopId, cafeId]);
+    if (!body.is_active) {
+      await client.query(
+        `UPDATE ${TABLE_USERS} SET token_version = token_version + 1, updated_at = NOW()
+          WHERE shop_id = $1 AND cafe_id = $2 AND NOT is_super_admin`, [shopId, cafeId]);
+    }
+    await audit(client, req.user_id, cafeId, body.is_active ? 'SHOP_ENABLED' : 'SHOP_DISABLED', { shop_id: shopId });
+    return { ...shop, is_active: body.is_active };
+  });
+  res.json({ status: 'success', data });
 });

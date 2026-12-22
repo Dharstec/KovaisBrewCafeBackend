@@ -19,9 +19,10 @@ const mailer = require('../services/mailer');
 const { withTransaction } = require('../helpers/tx');
 const { asyncHandler, badRequest, forbidden, notFoundError, AppError } = require('../helpers/http');
 const { toId, toText } = require('../helpers/validate');
-const { checkPasswordStrength } = require('./users');
+const { checkPasswordStrength, withStaffWrite } = require('./users');
 
 const TABLE_USERS    = process.env.TABLE_USERS || 'users';
+const TABLE_ROLES    = process.env.TABLE_ROLES || 'roles';
 const SALT_ROUNDS    = parseInt(process.env.SALT_ROUNDS, 10) || 10;
 const EMAIL_MINUTES  = parseInt(process.env.RESET_LINK_MINUTES, 10) || 30;
 const ADMIN_HOURS    = parseInt(process.env.RESET_LINK_ADMIN_HOURS, 10) || 24;
@@ -51,15 +52,22 @@ function appUrl() {
 }
 
 /* A new link for the user; their older unused links stop working. */
-async function createLink(userId, { minutes, createdBy = null, cafeId = null, email = null, ip = null }) {
+async function createLink(userId, { minutes, actor = null, email = null, ip = null }) {
   const token = crypto.randomBytes(32).toString('base64url');
-  const expiresAt = await withTransaction(async (client) => {
+  const createdBy = actor?.user_id ?? null;
+  const write = actor ? fn => withStaffWrite(actor, null, fn) : withTransaction;
+  return write(async (client) => {
     // Serialize with owner provisioning and bind email links to the current address.
     const { rows: users } = await client.query(
-      `SELECT is_super_admin, email, cafe_id FROM ${TABLE_USERS} WHERE id = $1 FOR UPDATE`, [userId]);
+      `SELECT u.user_name, u.is_super_admin, u.email, u.cafe_id, u.shop_id, r.role_type
+         FROM ${TABLE_USERS} u JOIN ${TABLE_ROLES} r ON r.id = u.role_id
+        WHERE u.id = $1 FOR UPDATE OF u`, [userId]);
     if (!users.length || (!createdBy && users[0].email !== email)) throw notFoundError('User not found');
     if (createdBy && users[0].is_super_admin) throw forbidden('The Super Admin account is protected');
-    if (createdBy && users[0].cafe_id !== cafeId) throw notFoundError('User not found');
+    if (actor && (users[0].cafe_id !== actor.cafe_id ||
+        (!actor.is_super_admin && (users[0].shop_id !== actor.shop_id || users[0].role_type === 'Admin')))) {
+      throw notFoundError('User not found');
+    }
     await client.query(
       `UPDATE password_resets SET revoked_at = NOW()
         WHERE user_id = $1 AND used_at IS NULL AND revoked_at IS NULL`, [userId]);
@@ -72,9 +80,8 @@ async function createLink(userId, { minutes, createdBy = null, cafeId = null, em
     if (!rows.length) throw notFoundError('User not found');
     await client.query(
       `DELETE FROM password_resets WHERE created_at < NOW() - make_interval(days => $1::int)`, [KEEP_DAYS]);
-    return rows[0].expires_at;
+    return { token, expiresAt: rows[0].expires_at, userName: users[0].user_name };
   });
-  return { token, expiresAt };
 }
 
 /* The link for `token`, or the reason it cannot be used. */
@@ -209,16 +216,13 @@ const resetPassword = asyncHandler(async (req, res) => {
 const createResetLink = asyncHandler(async (req, res) => {
   const id = toId(req.params.id);
   if (!id) throw notFoundError('User not found');
-  const { rows } = await pool.query(`SELECT id, user_name FROM ${TABLE_USERS} WHERE id = $1`, [id]);
-  if (!rows.length) throw notFoundError('User not found');
-
-  const { token, expiresAt } = await createLink(id, {
-    minutes: ADMIN_HOURS * 60, createdBy: req.user_id, cafeId: req.cafe_id, ip: req.ip
+  const { token, expiresAt, userName } = await createLink(id, {
+    minutes: ADMIN_HOURS * 60, actor: req, ip: req.ip
   });
   res.set('Cache-Control', 'no-store');
   res.status(201).json({
     status: 'success',
-    data: { token, expires_at: expiresAt, user_name: rows[0].user_name }
+    data: { token, expires_at: expiresAt, user_name: userName }
   });
 });
 

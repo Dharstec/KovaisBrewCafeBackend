@@ -1,5 +1,36 @@
 # Multi-café POS deployment
 
+## Upgrade an existing multi-café installation to outlet controls
+
+For sites with all six December 20 migrations applied, the only new migration is
+`2026-12-22_01_outlet_access`. The existing Super Admin keeps their login.
+
+1. Finish or hold open orders, pause access to the tills and back up the database.
+   Check out the matching Gokul backend release. Run `npm run migrate -- --status`
+   in its directory and confirm the database and pending changes.
+2. Stop the previous API processes before running `npm run migrate`. Existing
+   assignments are preserved. Each unassigned café admin keeps the first active
+   outlet in that café, or its first disabled outlet if there are no active ones.
+   These admins must sign in again. If any ordinary staff lack an outlet,
+   the migration rolls back for review. Assign them to the correct outlet first.
+3. Start every API process with the new code. Check that `/api/health` returns
+   HTTP 200 and no pending migrations. Publish the contents of the matching
+   web build's `browser/` folder, then update desktop clients to 1.0.2.
+4. Verify outlet assignments in **Cafés → Outlets → Users** before reopening
+   the tills. Do not run older API processes alongside this release.
+
+Only the Super Admin can add, disable or enable outlets, edit shop and receipt
+details, create roles, assign outlet admins and move users between outlets in
+the same café. Use **Cafés → Outlets** for these actions. Disabling an outlet
+blocks orders and staff access there, including existing sessions and reset links.
+Bills, users and sales history stay intact. Restoring access requires a fresh
+sign-in and an active café subscription. The Super Admin can still open the
+platform panel if every outlet is disabled.
+
+An outlet admin uses **Outlet staff → Add user** to create staff in the assigned
+outlet. Staff at other outlets and administrator accounts are excluded. Changes
+to device printer settings remain available at the till.
+
 ## Upgrade a running POS to the platform panel
 
 Use the backend's production configuration and take a backup as described below.
@@ -9,9 +40,8 @@ before giving those customers access.
 
 1. Get the updated backend and web builds from the Gokul branches. Check the database
    target and pending updates with `npm run migrate -- --status`.
-2. Run `npm run migrate -- --to 2026-12-20_01_tenants` before restarting the API.
-   This applies the two platform migrations on a current POS without archiving tables.
-   On older pre-POS installations follow the full rollout below.
+2. For an older installation follow the full rollout below. Keep the tills paused
+   until all migrations have run and administrator assignments are verified.
 3. Restart **every** backend process with the new code. Deploy the new web build
    and install the updated desktop app. Allow the web origin and `kbc://app` if
    you restrict CORS. The API health endpoint should return HTTP 200 on a fully
@@ -21,11 +51,12 @@ before giving those customers access.
    in place and its previous sessions and reset links expire. Otherwise an account is
    created. A repeat run preserves the password and refuses to replace another owner.
 5. Sign in with the owner email. **Cafés → Add café** creates a new business, outlet,
-   receipt profile and administrator. **Manage** edits a plan or access date, adds an
-   outlet, opens a till or its users, and suspends or restores staff access.
+   receipt profile and first outlet administrator. **Manage** edits a plan or
+   access date and suspends or restores café access. **Outlets** opens individual
+   tills, staff directories and outlet controls.
    Use an email to sign in when two cafés have a user with the same name.
-6. Confirm each client sees only its own outlets. An Admin can manage all outlets
-   for that café. Other staff are assigned to one outlet. A Super Admin can switch
+6. Confirm each outlet admin and staff member sees only their assigned outlet.
+   The Super Admin can switch
    between cafés. Save orders before switching accounts or outlets on a shared
    computer. Other tabs clear drafts and pending print choices on a switch.
 
@@ -59,7 +90,7 @@ reset links (by e-mail, or made by an admin), and adds the POS core: one-step ch
 daily token numbers, voids with reasons, an audit trail, reprints marked
 DUPLICATE, day close (Z report), reports, and receipt details per shop.
 
-Six database migrations go with it. They run in two steps around the
+Seven database migrations go with it. They run in two steps around the
 backend deploy, so the shop never runs code that does not match the database.
 
 | Migration | What it does | When |
@@ -70,6 +101,7 @@ backend deploy, so the shop never runs code that does not match the database.
 | `2026-12-20_02_archive_inventory_hr` | Moves the stock / HR tables, with all their rows, into the `archive` schema. Nothing is deleted. | **After** the new backend |
 | `2026-12-20_03_drop_login_otp` | Drops the two unused OTP columns on `users`. | **After** the new backend |
 | `2026-12-20_04_password_resets` | Adds the table for password reset links. Nothing else changes. | With 02 and 03 (any time is safe) |
+| `2026-12-22_01_outlet_access` | Assigns previously unbound café admins and retires invalid staff reset links. | After password resets, before reopening tills |
 
 Pick a quiet time (after closing). The whole thing takes a few minutes.
 
@@ -150,7 +182,7 @@ curl https://kovaisbrewcafe.dharstec.com/api/health
 ```
 
 Until step 5 is done it answers `503` with `"status": "schema-outdated"` and the
-three pending migrations. That is expected. If anything else looks wrong, restore
+remaining pending migrations. That is expected. If anything else looks wrong, restore
 the old backend: step 2 did not break it.
 
 Optional settings in `.env` (all have defaults):
@@ -179,7 +211,7 @@ Build and publish it as you do today:
 
 ```sh
 cd ../KovaisBrewFrontend
-npm ci
+npm ci --legacy-peer-deps
 npx ng build            # production build into dist/kovais-brew-frontend
 ```
 
@@ -188,7 +220,8 @@ Ask the tills to reload the page once (Ctrl+Shift+R) so they pick up the new ver
 ## 5. Apply the remaining migrations
 
 ```sh
-npm run migrate                      # applies 02, 03 and 04
+cd ../KovaisBrewBackend
+npm run migrate                      # includes the outlet access migration
 npm run migrate -- --status          # all applied
 curl https://kovaisbrewcafe.dharstec.com/api/health   # 200, "status": "ok"
 ```
@@ -201,9 +234,8 @@ forgotten password is reset in one of these ways:
 * **Forgot password?** on the sign-in page e-mails a link to the account's
   address (needs `APP_URL` and the e-mail settings above). Try it once with
   your own account.
-* **Reset link** next to each user in **More → Users & Roles**: an admin copies
-  the link, or shares it on WhatsApp from a phone. Use this for staff without
-  a real e-mail address.
+* **Reset link** under **Outlet staff** lets an outlet admin help their own
+  staff. A Super Admin can also issue links for outlet admins under **Users & roles**.
 * `npm run set-password -- <username-or-email>` on the server.
 
 Each link works once and signs the user out on every device. Anyone can change
@@ -211,7 +243,7 @@ their own password under **Settings → Password**.
 
 ## 7. Shop details on receipts
 
-Sign in as admin, open **Settings → Receipt details**, and check the address,
+Sign in as Super Admin, open **Cafés → Outlets → Details**, and check the address,
 phone, GSTIN and FSSAI licence number. The migration filled in the heading,
 phone, thank-you line and Instagram handle from the old receipt, but **not the
 address**: the database has `Coimbatore` for shop 1, so set it to

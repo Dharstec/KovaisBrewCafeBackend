@@ -78,6 +78,7 @@ test('only the owner can revoke staff or admin sessions and staff can sign back 
 test('promotion preserves the account and expires old sessions and admin reset links', async () => {
   // Fresh ownership state in this disposable fixture.
   await ctx.pool.query('DELETE FROM users WHERE is_super_admin');
+  await ctx.pool.query('UPDATE users SET shop_id = 2 WHERE id = 1');
   const token = (await login('owner')).body.data.accessToken;
   const reset = await ctx.api('POST', '/api/users/4/reset-link', { token });
   assert.equal(reset.status, 201);

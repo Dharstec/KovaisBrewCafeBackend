@@ -23,7 +23,7 @@ async function currentUser(id, shopId) {
        FROM ${TABLE_USERS} u
        JOIN cafes c ON c.id = u.cafe_id
        JOIN ${TABLE_ROLES} r ON r.id = u.role_id AND (r.cafe_id IS NULL OR r.cafe_id = u.cafe_id)
-       LEFT JOIN shops s ON s.is_active AND s.id = CASE WHEN r.role_type = 'Admin'
+       LEFT JOIN shops s ON s.is_active AND s.id = CASE WHEN u.is_super_admin AND r.role_type = 'Admin'
          THEN COALESCE($2::int, (SELECT min(id) FROM shops WHERE cafe_id = u.cafe_id AND is_active))
          ELSE u.shop_id END
       WHERE u.id = $1`,
@@ -48,7 +48,9 @@ exports.verifyToken = (req, res, next) => {
       return res.status(401).json({ success: false, code: 'SESSION_EXPIRED', message: "Your session has expired. Please sign in again." });
     }
     try {
-      const user = await currentUser(Number(decoded.user_id), toId(req.headers['x-shop-id']));
+      const header = req.headers['x-shop-id'];
+      const requestedShop = toId(header);
+      const user = await currentUser(Number(decoded.user_id), requestedShop);
       if (!user || (decoded.tv ?? 0) !== user.token_version) {
         return res.status(401).json({ success: false, code: 'SESSION_EXPIRED', message: "Your session has ended. Please sign in again." });
       }
@@ -64,9 +66,15 @@ exports.verifyToken = (req, res, next) => {
       if (!req.is_super_admin && !user.enabled) {
         return res.status(401).json({ success: false, code: 'CAFE_INACTIVE', message: 'Café access has ended. Contact the provider.' });
       }
-      if (!(req.is_super_admin && req.path.startsWith('/platform/')) &&
-          (!user.selected_shop || (!req.is_super_admin && user.selected_cafe !== user.cafe_id))) {
-        return res.status(403).json({ success: false, code: 'FORBIDDEN', message: 'Choose a shop assigned to this account.' });
+      // The owner must be able to restore even the last outlet, discover active
+      // outlets and change their password without a working till selection.
+      const platformAccess = req.is_super_admin && (req.path.startsWith('/platform/') ||
+        req.path === '/shops' || req.path === '/me/password');
+      if (!req.is_super_admin && (!user.selected_shop || user.selected_cafe !== user.cafe_id)) {
+        return res.status(401).json({ success: false, code: 'SHOP_INACTIVE', message: 'Your outlet is unavailable. Contact the Super Admin.' });
+      }
+      if (!platformAccess && (!user.selected_shop || (header !== undefined && requestedShop !== user.selected_shop))) {
+        return res.status(403).json({ success: false, code: 'SHOP_UNAVAILABLE', message: 'Choose an active outlet assigned to this account.' });
       }
       req.menu = user.menu;
       req.shop_id = user.selected_shop;

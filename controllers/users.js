@@ -8,6 +8,7 @@
 const bcrypt = require("bcryptjs");
 const jwt    = require("jsonwebtoken");
 const pool   = require("../middleware/db");
+const { withTransaction } = require("../helpers/tx");
 const { asyncHandler, badRequest, forbidden, notFoundError, conflict, AppError } = require("../helpers/http");
 const { toId, toText } = require("../helpers/validate");
 
@@ -64,7 +65,7 @@ const login = asyncHandler(async (req, res) => {
             r.role_type, r.role_behaviour, r.menu, u.cafe_id, c.name AS cafe_name,
             (c.is_active AND (c.expires_on IS NULL OR c.expires_on >= CURRENT_DATE)) AS enabled,
             (SELECT min(s.id) FROM shops s WHERE s.cafe_id = c.id AND s.is_active
-              AND (r.role_type = 'Admin' OR s.id = u.shop_id)) AS default_shop_id,
+              AND ((u.is_super_admin AND r.role_type = 'Admin') OR s.id = u.shop_id)) AS default_shop_id,
             (LOWER(u.email) = LOWER($1)) AS email_match
        FROM ${TABLE_USERS} u
        JOIN ${TABLE_ROLES} r ON r.id = u.role_id AND (r.cafe_id IS NULL OR r.cafe_id = u.cafe_id)
@@ -88,8 +89,9 @@ const login = asyncHandler(async (req, res) => {
     throw new AppError(401, 'INVALID_CREDENTIALS', BAD_CREDENTIALS);
   }
 
-  if (!(user.is_super_admin && user.role_type === 'Admin') && (!user.enabled || !user.default_shop_id)) {
-    throw new AppError(403, 'CAFE_INACTIVE', 'Café access has ended. Contact the provider.');
+  if (!(user.is_super_admin && user.role_type === 'Admin')) {
+    if (!user.enabled) throw new AppError(403, 'CAFE_INACTIVE', 'Café access has ended. Contact the provider.');
+    if (!user.default_shop_id) throw new AppError(403, 'SHOP_INACTIVE', 'This outlet is unavailable. Contact the Super Admin.');
   }
   const { password: _hash, email_match: _m, enabled, ...userData } = user;
   res.set('Cache-Control', 'no-store');
@@ -138,18 +140,64 @@ const changeOwnPassword = asyncHandler(async (req, res) => {
 const protectedAccount = () => forbidden('The Super Admin account is protected');
 const reservedRole = name => name.replace(/[\s_-]+/g, '').toLowerCase() === 'superadmin';
 
-async function roleById(roleId, cafeId) {
-  const { rows } = await pool.query(`SELECT id, role_type FROM ${TABLE_ROLES} WHERE id = $1 AND (cafe_id IS NULL OR cafe_id = $2)`, [roleId, cafeId]);
-  if (rows[0] && reservedRole(rows[0].role_type)) throw protectedAccount();
-  return rows[0] || null;
+function assignmentId(value) {
+  if (typeof value === 'number' || (typeof value === 'string' && /^\d+$/.test(value))) return toId(value);
+  return null;
 }
 
-async function resolveShop(roleType, shopIdRaw, fallback, cafeId) {
-  if (roleType === 'Admin') return null; // admins work across their café’s shops
-  const shopId = toId(shopIdRaw) || fallback;
-  const { rows } = await pool.query(`SELECT id FROM shops WHERE id = $1 AND cafe_id = $2 AND is_active = true`, [shopId, cafeId]);
-  if (!rows.length) throw badRequest('INVALID_SHOP', 'Choose an active shop for this user');
+async function assignableRole(req, value) {
+  const id = assignmentId(value);
+  if (!id) throw badRequest('INVALID_ROLE', 'Choose a role');
+  const { rows } = await pool.query(`SELECT id, role_type FROM ${TABLE_ROLES} WHERE id = $1 AND (cafe_id IS NULL OR cafe_id = $2)`, [id, req.cafe_id]);
+  if (!rows.length) throw badRequest('INVALID_ROLE', 'Choose a role');
+  if (reservedRole(rows[0].role_type)) throw protectedAccount();
+  if (!req.is_super_admin && rows[0].role_type === 'Admin') throw forbidden('Only the Super Admin can assign an Admin role');
+  return rows[0];
+}
+
+function checkAccountScope(req, body) {
+  if (Object.hasOwn(body, 'is_super_admin')) throw protectedAccount();
+  if (body.cafe_id !== undefined && assignmentId(body.cafe_id) !== req.cafe_id) {
+    throw forbidden('Choose a user in the current café');
+  }
+}
+
+function assignedShop(req, value, fallback) {
+  const shopId = value === undefined ? fallback : assignmentId(value);
+  if (!shopId) throw badRequest('INVALID_SHOP', 'Choose an active outlet for this user');
+  if (!req.is_super_admin && shopId !== req.shop_id) throw forbidden('Only the Super Admin can assign another outlet');
   return shopId;
+}
+
+// After password hashing, serialize the write with any outlet suspension or
+// reassignment of the acting administrator. The owner can still manage a
+// disabled account, but every new outlet assignment must be active.
+function withStaffWrite(req, assignment, write) {
+  return withTransaction(async client => {
+    const shopId = req.is_super_admin ? assignment : req.shop_id;
+    if (shopId) {
+      const { rowCount } = await client.query(
+        'SELECT 1 FROM shops WHERE id = $1 AND cafe_id = $2 AND is_active FOR SHARE', [shopId, req.cafe_id]);
+      if (!rowCount) throw badRequest('INVALID_SHOP', 'Choose an active outlet in the current café');
+    }
+    if (!req.is_super_admin) {
+      const { rowCount } = await client.query(
+        `SELECT 1 FROM ${TABLE_USERS} u JOIN ${TABLE_ROLES} r ON r.id = u.role_id
+          WHERE u.id = $1 AND u.shop_id = $2 AND u.cafe_id = $3 AND u.token_version = $4
+            AND r.role_type = 'Admin' AND NOT u.is_super_admin FOR SHARE OF u`,
+        [req.user_id, req.shop_id, req.cafe_id, req.token_version]);
+      if (!rowCount) throw new AppError(401, 'SESSION_EXPIRED', 'Your access has changed. Please sign in again.');
+    }
+    return write(client);
+  });
+}
+
+// The target's token_version invalidates links *to* a transferred user.
+// Also retire links that user issued to staff while administering this outlet.
+async function revokeIssuedLinks(client, id) {
+  await client.query(
+    `UPDATE password_resets SET revoked_at = NOW()
+      WHERE created_by = $1 AND used_at IS NULL AND revoked_at IS NULL`, [id]);
 }
 
 async function assertUnique({ email, userName }, cafeId, exceptId = null) {
@@ -169,38 +217,38 @@ async function assertUnique({ email, userName }, cafeId, exceptId = null) {
 
 const createUser = asyncHandler(async (req, res) => {
   const body     = req.body || {};
-  if (Object.hasOwn(body, 'is_super_admin')) throw protectedAccount();
+  checkAccountScope(req, body);
   const userName = toText(body.user_name, 255);
   const email    = toText(body.email, 255)?.toLowerCase();
-  const roleId   = toId(body.role_id);
 
   if (!userName) throw badRequest('INVALID_NAME', 'Username is required');
   if (!email || !EMAIL_RX.test(email)) throw badRequest('INVALID_EMAIL', 'Enter a valid email');
   checkPasswordStrength(body.password);
-  const role = roleId && await roleById(roleId, req.cafe_id);
-  if (!role) throw badRequest('INVALID_ROLE', 'Choose a role');
+  const role = await assignableRole(req, body.role_id);
+  const shopId = assignedShop(req, body.shop_id, req.shop_id);
 
   await assertUnique({ email, userName }, req.cafe_id);
-  const shopId = await resolveShop(role.role_type, body.shop_id, req.shop_id, req.cafe_id);
   const hash   = await bcrypt.hash(body.password, SALT_ROUNDS);
 
-  await pool.query(
-    `INSERT INTO ${TABLE_USERS} (user_name, email, password, role_id, shop_id, cafe_id, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
-    [userName, email, hash, role.id, shopId, req.cafe_id]
-  );
+  await withStaffWrite(req, shopId, async client => {
+    await client.query(
+      `INSERT INTO ${TABLE_USERS} (user_name, email, password, role_id, shop_id, cafe_id, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
+      [userName, email, hash, role.id, shopId, req.cafe_id]
+    );
+  });
   res.json({ status: 'success', message: 'Successfully Created' });
 });
 
 const getUsers = asyncHandler(async (req, res) => {
   const { rows } = await pool.query(`
     SELECT u.id, u.user_name, u.email, u.shop_id, u.role_id, u.is_super_admin,
-           r.role_type, s.name AS shop_name, u.created_at
+           r.role_type, s.name AS shop_name, s.is_active AS shop_active, u.created_at
       FROM ${TABLE_USERS} u
       JOIN ${TABLE_ROLES} r ON r.id = u.role_id
       LEFT JOIN shops s ON s.id = u.shop_id
-     WHERE u.cafe_id = $1 AND (NOT u.is_super_admin OR $2)
-     ORDER BY u.is_super_admin DESC, u.created_at DESC`, [req.cafe_id, req.is_super_admin]);
+     WHERE u.cafe_id = $1 AND ($2 OR (u.shop_id = $3 AND NOT u.is_super_admin AND r.role_type <> 'Admin'))
+     ORDER BY u.is_super_admin DESC, u.created_at DESC`, [req.cafe_id, req.is_super_admin, req.shop_id]);
   res.json({ status: 'success', data: rows });
 });
 
@@ -209,16 +257,19 @@ const updateUser = asyncHandler(async (req, res) => {
   if (!id) throw notFoundError('User not found');
   const body = req.body || {};
 
-  if (Object.hasOwn(body, 'is_super_admin')) throw protectedAccount();
+  checkAccountScope(req, body);
   const { rows: current } = await pool.query(
-    `SELECT u.id, u.role_id, u.shop_id, u.is_super_admin, r.role_type
+    `SELECT u.id, u.role_id, u.shop_id, u.is_super_admin, u.token_version, r.role_type
        FROM ${TABLE_USERS} u JOIN ${TABLE_ROLES} r ON r.id = u.role_id WHERE u.id = $1 AND (u.cafe_id = $2 OR u.is_super_admin)`, [id, req.cafe_id]);
   if (!current.length) throw notFoundError('User not found');
   const before = current[0];
   if (before.is_super_admin) throw protectedAccount();
+  if (!req.is_super_admin && (before.shop_id !== req.shop_id || before.role_type === 'Admin')) {
+    throw notFoundError('User not found');
+  }
 
   const sets = [];
-  const params = [id];
+  const params = [id, req.cafe_id, before.role_id, before.shop_id, before.token_version];
   const set = (col, value) => { params.push(value); sets.push(`${col} = $${params.length}`); };
   let signOut = false;
 
@@ -236,22 +287,12 @@ const updateUser = asyncHandler(async (req, res) => {
     signOut = true;
   }
 
-  let roleType = before.role_type;
-  if (body.role_id !== undefined) {
-    const role = await roleById(toId(body.role_id), req.cafe_id);
-    if (!role) throw badRequest('INVALID_ROLE', 'Choose a role');
-    if (id === req.user_id && role.role_type !== 'Admin') {
-      throw badRequest('SELF_DEMOTE', 'You cannot remove your own admin role');
-    }
-    roleType = role.role_type;
-    if (role.id !== before.role_id) signOut = true;
-    set('role_id', role.id);
-  }
-  if (body.role_id !== undefined || body.shop_id !== undefined) {
-    const shopId = await resolveShop(roleType, body.shop_id, before.shop_id || req.shop_id, req.cafe_id);
-    if ((shopId ?? null) !== (before.shop_id ?? null)) signOut = true;
-    set('shop_id', shopId);
-  }
+  const roleId = body.role_id === undefined ? before.role_id : (await assignableRole(req, body.role_id)).id;
+  if (body.role_id !== undefined) set('role_id', roleId);
+  const shopId = assignedShop(req, body.shop_id, before.shop_id);
+  if (shopId !== before.shop_id) set('shop_id', shopId);
+  const accessChanged = roleId !== before.role_id || shopId !== before.shop_id;
+  if (accessChanged) signOut = true;
   if (typeof body.password === 'string' && body.password.length) {
     checkPasswordStrength(body.password);
     set('password', await bcrypt.hash(body.password, SALT_ROUNDS));
@@ -261,10 +302,17 @@ const updateUser = asyncHandler(async (req, res) => {
   if (!sets.length) throw badRequest('NOTHING_TO_UPDATE', 'Nothing to update');
   if (signOut) sets.push('token_version = token_version + 1');
 
-  const { rowCount } = await pool.query(
-    `UPDATE ${TABLE_USERS} SET ${sets.join(', ')}, updated_at = NOW()
-      WHERE id = $1 AND NOT is_super_admin AND cafe_id = $${params.length + 1}`, [...params, req.cafe_id]);
-  if (!rowCount) throw protectedAccount();
+  const assignment = body.shop_id !== undefined || body.role_id !== undefined ? shopId : null;
+  await withStaffWrite(req, assignment, async client => {
+    // A concurrent promotion, move or session revocation invalidates the
+    // authority just checked, including when this update only sets a password.
+    const { rowCount } = await client.query(
+      `UPDATE ${TABLE_USERS} SET ${sets.join(', ')}, updated_at = NOW()
+        WHERE id = $1 AND cafe_id = $2 AND NOT is_super_admin AND role_id = $3
+          AND shop_id IS NOT DISTINCT FROM $4 AND token_version = $5`, params);
+    if (!rowCount) throw conflict('USER_CHANGED', 'This account has changed. Refresh the user list and try again.');
+    if (accessChanged && before.role_type === 'Admin') await revokeIssuedLinks(client, id);
+  });
   res.json({ status: 'success', message: signOut ? 'User updated and signed out of other sessions' : 'User updated' });
 });
 
@@ -273,8 +321,18 @@ const deleteUser = asyncHandler(async (req, res) => {
   if (!id) throw notFoundError('User not found');
   if (id === req.user_id) throw badRequest('SELF_DELETE', 'You cannot delete your own account');
 
-  const { rows } = await pool.query(`DELETE FROM ${TABLE_USERS} WHERE id = $1 AND NOT is_super_admin AND cafe_id = $2 RETURNING id`, [id, req.cafe_id]);
-  if (!rows.length) await rejectMissingOrProtected(id);
+  await withStaffWrite(req, null, async client => {
+    const { rows } = await client.query(
+      `SELECT u.is_super_admin FROM ${TABLE_USERS} u JOIN ${TABLE_ROLES} r ON r.id = u.role_id
+        WHERE u.id = $1 AND (u.is_super_admin OR
+          (u.cafe_id = $2 AND ($3 OR (u.shop_id = $4 AND r.role_type <> 'Admin'))))
+        FOR UPDATE OF u`, [id, req.cafe_id, req.is_super_admin, req.shop_id]);
+    if (!rows.length) throw notFoundError('User not found');
+    if (rows[0].is_super_admin) throw protectedAccount();
+    // Deletion would clear created_by, so revoke links before the FK runs.
+    await revokeIssuedLinks(client, id);
+    await client.query(`DELETE FROM ${TABLE_USERS} WHERE id = $1`, [id]);
+  });
   res.json({ status: 'success', message: 'User deleted' });
 });
 
@@ -297,7 +355,10 @@ const revokeSessions = asyncHandler(async (req, res) => {
 /* ── Admin: roles ──────────────────────────────────────────────────── */
 
 const getRoles = asyncHandler(async (req, res) => {
-  const { rows } = await pool.query(`SELECT id, role_type, created_at FROM ${TABLE_ROLES} WHERE cafe_id IS NULL OR cafe_id = $1 ORDER BY id`, [req.cafe_id]);
+  const { rows } = await pool.query(
+    `SELECT id, role_type, created_at FROM ${TABLE_ROLES}
+      WHERE (cafe_id IS NULL OR cafe_id = $1) AND ($2 OR role_type <> 'Admin') ORDER BY id`,
+    [req.cafe_id, req.is_super_admin]);
   res.json({ status: 'success', data: rows });
 });
 
@@ -328,5 +389,5 @@ module.exports = {
   login, changeOwnPassword,
   createUser, getUsers, updateUser, deleteUser, revokeSessions,
   getRoles, createRole,
-  checkPasswordStrength
+  checkPasswordStrength, withStaffWrite
 };

@@ -136,6 +136,6 @@ test('each shop sees only its own day; sign-in is required', async () => {
   assert.equal(other.body.sales.bills, 0);
   assert.equal(other.body.alerts.pending_bills, 0);
   const admin2 = await ctx.api('GET', '/api/dashboard/overview', { as: 'admin', shop: 2 });
-  assert.equal(admin2.body.sales.net, 0);
+  assert.equal(admin2.status, 403);
   assert.equal((await ctx.api('GET', '/api/dashboard/overview', { token: null })).status, 401);
 });

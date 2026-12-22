@@ -4,7 +4,7 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { Client } = require('pg');
 const { createTestDatabase, config, TEST_DB } = require('./helpers/testApp');
-const { migrate } = require('../scripts/migrate');
+const { migrate, listMigrationFiles } = require('../scripts/migrate');
 
 let c;
 let applied;
@@ -26,8 +26,44 @@ test('all versioned migrations apply in order', () => {
     '2026-12-20_01_tenants',
     '2026-12-20_02_archive_inventory_hr',
     '2026-12-20_03_drop_login_otp',
-    '2026-12-20_04_password_resets'
+    '2026-12-20_04_password_resets',
+    '2026-12-22_01_outlet_access'
   ]);
+});
+
+test('ordinary users must have an outlet, and legacy assignments survive the upgrade', async () => {
+  const { rows } = await c.query('SELECT id, shop_id FROM users ORDER BY id');
+  assert.deepEqual(rows.map(u => u.shop_id), [1, 1, 1, 2]);
+  await assert.rejects(c.query('UPDATE users SET shop_id = NULL WHERE id = 1'), /users_require_outlet/);
+});
+
+test('existing café admins keep the first active outlet in their own café and lose old sessions', async () => {
+  // Recreate the prior schema inside a rolled-back transaction in the test database.
+  const migration = listMigrationFiles().find(m => m.name === '2026-12-22_01_outlet_access');
+  await c.query('BEGIN');
+  try {
+    await c.query(`
+      ALTER TABLE users DROP CONSTRAINT users_require_outlet;
+      UPDATE users SET shop_id = NULL WHERE id = 1;
+      UPDATE shops SET is_active = false WHERE id = 1;
+      INSERT INTO cafes (id, name) VALUES (20, 'Second café');
+      INSERT INTO shops (id, code, name, cafe_id, is_active) VALUES
+        (30, 'EAST', 'East', 20, false), (31, 'WEST', 'West', 20, true);
+      INSERT INTO users (id, role_id, user_name, email, password, cafe_id, is_super_admin) VALUES
+        (10, 2, 'second', 'second@test.local', 'test', 20, false),
+        (11, 2, 'platform', 'platform@test.local', 'test', 1, true);
+      INSERT INTO password_resets (user_id, token_hash, user_token_version, created_by, expires_at)
+        VALUES (2, repeat('a',64), 0, 1, NOW() + interval '1 day'),
+               (4, repeat('b',64), 0, 1, NOW() + interval '1 day');
+    `);
+    await c.query(migration.sql);
+    const admins = await c.query('SELECT shop_id, token_version FROM users WHERE role_id = 2 ORDER BY id');
+    assert.deepEqual(admins.rows.map(r => [r.shop_id, r.token_version]), [[2, 1], [31, 1], [null, 0]]);
+    const links = await c.query('SELECT user_id FROM password_resets WHERE revoked_at IS NULL');
+    assert.deepEqual(links.rows.map(r => r.user_id), [4]);
+  } finally {
+    await c.query('ROLLBACK');
+  }
 });
 
 test('running migrate again changes nothing', async () => {

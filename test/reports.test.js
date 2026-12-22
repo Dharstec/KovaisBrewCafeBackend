@@ -100,7 +100,9 @@ test('day close: expected cash = opening + cash sales − cash paid out', async 
   assert.equal(hist.body.data[0].business_date, today);
 });
 
-test('receipt settings: admin edits, values validated, everyone reads', async () => {
+test('receipt settings: Super Admin edits, values validated, everyone reads their own', async () => {
+  assert.equal((await ctx.api('PUT', '/api/shops/1', { as: 'admin', body: { name: 'Renamed' } })).status, 403);
+  await ctx.pool.query('UPDATE users SET is_super_admin = true, shop_id = NULL WHERE id = 1');
   const bad = await ctx.api('PUT', '/api/shops/1', { as: 'admin', body: { gstin: '12345' } });
   assert.equal(bad.status, 400);
   const ok = await ctx.api('PUT', '/api/shops/1', {
